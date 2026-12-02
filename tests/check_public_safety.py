@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -22,8 +23,17 @@ PATTERNS = [
     ("IPv6", re.compile(rb"\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b", re.I)),
     ("token", re.compile(rb"\b(?:sk-[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{12,}|xox[bap]-[A-Za-z0-9-]{10,})\b")),
     ("email", re.compile(rb"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
-    ("private-domain", re.compile(rb"\b[a-z0-9-]+\.(?:clawtech|tcinet|local|internal)\.[a-z]+\b", re.I)),
 ]
+
+# Домены своей инфраструктуры в репозиторий попадать не должны, но и хранить их
+# список в публичном коде незачем: задаём снаружи.
+# Пример: CHECK_PRIVATE_DOMAINS=corp.example,secret.example python tests/check_public_safety.py
+_extra_domains = [d.strip() for d in os.environ.get("CHECK_PRIVATE_DOMAINS", "").split(",") if d.strip()]
+if _extra_domains:
+    PATTERNS.append(("private-domain", re.compile(
+        rb"\b[a-z0-9-]+\.(?:" + b"|".join(re.escape(d.encode()) for d in _extra_domains) + rb")\.[a-z]+\b",
+        re.I,
+    )))
 
 ALLOW_IPS = {b"127.0.0.1", b"0.0.0.0"}   # локальные адреса в примерах допустимы
 
