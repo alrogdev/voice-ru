@@ -106,3 +106,50 @@ curl -s http://host:8081/v1/jobs/$ID/result.srt > meeting.srt
 | 409 | результата ещё нет (задача не `done`) |
 | 413 | файл больше лимита или длиннее лимита синхронного маршрута |
 | 415 | не удалось декодировать аудио (ASR) |
+
+## Ключи и статистика (`/admin/*`, только роль api)
+
+Три вида токенов:
+
+| Токен | Что даёт |
+|---|---|
+| `GIGAAM_ADMIN_TOKEN` | админские маршруты `/admin/*`; он же годится для `/v1/*` |
+| персональный ключ (`vr-…`) | только `/v1/*` от имени приложения; виден в статистике |
+| `GIGAAM_API_KEY` (legacy) | и то и другое; остаётся для шлюза и эксплуатации |
+
+Персональные ключи хранятся как `sha256` — токен показывается один раз при выдаче.
+
+### `POST /admin/keys`
+```json
+{"name": "app-razgon", "owner": "owner@example.com", "max_jobs_per_day": 5, "max_hours_per_day": 8}
+```
+`201` → `{"id": "…", "name": "app-razgon", "token": "vr-…"}`. Лимиты необязательны;
+при превышении `/v1/jobs` отвечает `429`.
+
+### `GET /admin/keys`
+Список без токенов: `id, name, owner, created, revoked_at, max_jobs_per_day,
+max_hours_per_day, note, jobs_24h, hours_24h, active`.
+
+### `POST /admin/keys/{id}/revoke`
+Отзыв: дальнейшие запросы с этим ключом получают `401`.
+
+### `GET /admin/stats?days=14`
+```json
+{"tz_offset_hours": 3,
+ "days": [{"date": "2026-12-02", "requests": 3, "errors": 1, "jobs": 7, "audio_h": 0.21}],
+ "by_key": [{"id": "…", "name": "app-razgon", "requests": 2, "jobs": 1, "audio_h": 0.0}],
+ "totals": {"requests": 3, "errors": 1, "jobs": 7, "audio_h": 0.21}}
+```
+Сутки считаются в поясе `DIAR_TZ_OFFSET_HOURS` (по умолчанию Москва). Журнал
+`api_requests` хранится `DIAR_STATS_KEEP_DAYS` суток (90), `/health` и `/docs`
+не считаются.
+
+### Админка с логином и паролем
+`admin/` — отдельное серверное приложение (FastAPI) на платформе Sky:
+`http://voice-ru-admin.apps.app.razgon.ru`. Вход по логину/паролю, сессия —
+подписанная cookie. Токен `GIGAAM_ADMIN_TOKEN` и ключи приложений в браузер не
+попадают: страница ходит в сервис сама, с сервера.
+
+Порт процесса — `8888` (требование Sky), переменные `API_BASE`,
+`API_ADMIN_TOKEN`, `ADMIN_USER`, `ADMIN_PASSWORD_HASH`, `SESSION_SECRET`.
+CORS сервису не нужен: запросы серверные.

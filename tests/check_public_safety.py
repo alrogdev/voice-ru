@@ -18,8 +18,10 @@ SKIP_DIRS = {".git", "__pycache__", "models", "corpus", "jobs", ".venv", "venv"}
 
 PATTERNS = [
     ("IPv4", re.compile(rb"\b(?:\d{1,3}\.){3}\d{1,3}\b")),
-    # «::»-форма либо 4+ групп: иначе в IPv6 попадают порты вида 1:8080:8080
-    ("IPv6", re.compile(rb"\b(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?\b", re.I)),
+    # «::»-форма с хотя бы одной hex-группой (иначе в IPv6 попадают CSS `::backdrop`
+    # и порты вида 1:8080:8080)
+    ("IPv6", re.compile(rb"\b(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?::[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*\b"
+                        rb"|\b[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*::\b", re.I)),
     ("IPv6", re.compile(rb"\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b", re.I)),
     ("token", re.compile(rb"\b(?:sk-[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{12,}|xox[bap]-[A-Za-z0-9-]{10,})\b")),
     ("email", re.compile(rb"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
@@ -35,7 +37,8 @@ if _extra_domains:
         re.I,
     )))
 
-ALLOW_IPS = {b"127.0.0.1", b"0.0.0.0"}   # локальные адреса в примерах допустимы
+ALLOW_IPS = {b"127.0.0.1", b"0.0.0.0"}          # локальные адреса в примерах допустимы
+ALLOW_DOC_NETS = ("203.0.113.", "198.51.100.", "192.0.2.")   # RFC 5737: адреса только для документации
 
 
 def main() -> None:
@@ -49,7 +52,9 @@ def main() -> None:
         for name, rx in PATTERNS:
             for m in rx.finditer(data):
                 token = m.group(0)
-                if name == "IPv4" and token in ALLOW_IPS:
+                if name == "IPv4" and (token in ALLOW_IPS or token.decode().startswith(ALLOW_DOC_NETS)):
+                    continue
+                if name == "email" and token.decode().lower().endswith(("example.com", "example.org", "example.net")):
                     continue
                 line = data.count(b"\n", 0, m.start()) + 1
                 print(f"{path.relative_to(ROOT)}:{line}: {name}: {token.decode('utf-8', 'replace')}")

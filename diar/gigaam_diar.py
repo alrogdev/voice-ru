@@ -13,9 +13,11 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -31,13 +33,15 @@ import onnx_asr
 import sherpa_onnx
 import soundfile as sf
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- настройки
 MODEL = os.environ.get("GIGAAM_MODEL", "gigaam-v3-e2e-ctc")
 QUANT = os.environ.get("GIGAAM_QUANTIZATION", "int8")
 TARGET_SR = 16000
-API_KEY = os.environ.get("GIGAAM_API_KEY", "")
+API_KEY = os.environ.get("GIGAAM_API_KEY", "")          # legacy-токен: шлюз и эксплуатация
+ADMIN_TOKEN = os.environ.get("GIGAAM_ADMIN_TOKEN", "") or API_KEY   # /admin/*: выдача и отзыв ключей
 
 MODELS_DIR = Path(os.environ.get("DIAR_MODELS_DIR", Path(__file__).resolve().parent / "models"))
 SEG_MODEL = os.environ.get("DIAR_SEG_MODEL", str(MODELS_DIR / "pyannote-segmentation-3.0" / "model.onnx"))
@@ -53,6 +57,8 @@ MAX_SYNC_SEC = float(os.environ.get("DIAR_MAX_SYNC_SEC", "1200"))     # 20 ми�
 MAX_UPLOAD_MB = float(os.environ.get("DIAR_MAX_UPLOAD_MB", "600"))
 JOBS_DIR = Path(os.environ.get("DIAR_JOBS_DIR", Path(__file__).resolve().parent / "jobs"))
 KEEP_HOURS = float(os.environ.get("DIAR_KEEP_HOURS", "48"))
+STATS_KEEP_DAYS = int(os.environ.get("DIAR_STATS_KEEP_DAYS", "90"))
+TZ_OFFSET_HOURS = int(os.environ.get("DIAR_TZ_OFFSET_HOURS", "3"))   # сутки в статистике — по Москве
 MAX_HOURS = float(os.environ.get("DIAR_MAX_HOURS", "6"))
 
 # Роль экземпляра: два процесса на двух портах с разными сетевыми границами.
@@ -84,6 +90,15 @@ app = FastAPI(
     redoc_url="/redoc" if API_ENABLED else None,
     openapi_url="/openapi.json" if API_ENABLED else None,
 )
+CORS_ORIGINS = [o.strip() for o in os.environ.get("DIAR_CORS_ORIGINS", "").split(",") if o.strip()]
+if CORS_ORIGINS:                                  # браузерная админка — отдельный origin
+    app.add_middleware(
+        CORSMiddleware, allow_origins=CORS_ORIGINS,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-ASR-Key"],
+        max_age=600,
+    )
+
 _lock = threading.Lock()                  # одна модель ASR/диаризации на процесс
 _stats: dict[str, Any] = {"sync": 0, "jobs": 0, "audio_s": 0.0, "elapsed_s": 0.0}
 
@@ -410,7 +425,19 @@ def _db() -> sqlite3.Connection:
     conn.execute("""CREATE TABLE IF NOT EXISTS jobs(
         id TEXT PRIMARY KEY, status TEXT, filename TEXT, speakers INTEGER, threshold REAL,
         created REAL, started REAL, finished REAL, duration REAL, speakers_detected INTEGER,
-        error TEXT, dir TEXT)""")
+        error TEXT, dir TEXT, key_id TEXT)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS api_keys(
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, owner TEXT, token_hash TEXT NOT NULL UNIQUE,
+        created REAL NOT NULL, revoked_at REAL, max_jobs_per_day INTEGER,
+        max_hours_per_day REAL, note TEXT)""")
+    try:                                              # старые базы: колонки key_id ещё нет
+        conn.execute("ALTER TABLE jobs ADD COLUMN key_id TEXT")
+    except sqlite3.OperationalError:
+        pass
+    conn.execute("""CREATE TABLE IF NOT EXISTS api_requests(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, key_id TEXT, route TEXT,
+        method TEXT, status INTEGER, duration_ms INTEGER, job_id TEXT)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_api_requests_ts ON api_requests(ts)")
     return conn
 
 
@@ -455,6 +482,9 @@ def _worker() -> None:
 
 
 def _cleanup_once() -> None:
+    stats_cutoff = time.time() - STATS_KEEP_DAYS * 86400
+    with _db() as conn:
+        conn.execute("DELETE FROM api_requests WHERE ts < ?", (stats_cutoff,))
     cutoff = time.time() - KEEP_HOURS * 3600
     with _db() as conn:
         for row in conn.execute("SELECT id, dir FROM jobs WHERE finished IS NOT NULL AND finished < ?", (cutoff,)):
@@ -481,17 +511,93 @@ if API_ENABLED:                                       # очередь и чис
     threading.Thread(target=_cleanup_loop, name="cleanup", daemon=True).start()
 
 
+# ---------------------------------------------------------------- журнал запросов и статистика
+_HASH_CACHE: dict[str, tuple[str, float]] = {}
+
+
+def _key_by_token(token: str | None) -> str | None:
+    """sha256 токена -> id ключа. Кэш на минуту, чтобы не читать базу на каждый запрос."""
+    if not token:
+        return None
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    now = time.time()
+    hit = _HASH_CACHE.get(digest)
+    if hit and now - hit[1] < 60:
+        return hit[0]
+    with _db() as conn:
+        row = conn.execute("SELECT id FROM api_keys WHERE token_hash=? AND revoked_at IS NULL",
+                           (digest,)).fetchone()
+    if row is None:
+        return None
+    _HASH_CACHE[digest] = (row["id"], now)
+    return row["id"]
+
+
+@app.middleware("http")
+async def _log_request(request, call_next):
+    """Пишем в api_requests всё, кроме страниц документации и /health."""
+    path = request.url.path
+    if path in ("/docs", "/redoc", "/openapi.json", "/health"):
+        return await call_next(request)
+    key_id = _key_by_token(_token_of(request.headers.get("x-asr-key"), request.headers.get("authorization")))
+    t0 = time.time()
+    response = await call_next(request)
+    route = getattr(request.scope.get("route"), "path", path)
+    try:
+        with _db() as conn:
+            conn.execute(
+                "INSERT INTO api_requests(ts, key_id, route, method, status, duration_ms) VALUES(?,?,?,?,?,?)",
+                (time.time(), key_id, route, request.method, response.status_code,
+                 int((time.time() - t0) * 1000)),
+            )
+    except Exception:                                  # noqa: BLE001 — журнал не должен ломать ответ
+        log.exception("не записал статистику запроса")
+    return response
+
+
+def _day(ts_expr: str) -> str:
+    """SQL-выражение суток в локальной зоне (по умолчанию Москва)."""
+    return f"date({ts_expr}, 'unixepoch', '{TZ_OFFSET_HOURS:+d} hours')"
+
+
 # ---------------------------------------------------------------- HTTP
-def _check(key: str | None, authorization: str | None = None) -> None:
-    if not API_KEY:
-        return
-    token = key
-    if not token and authorization:
+def _token_of(key: str | None, authorization: str | None) -> str | None:
+    """Ключ либо в X-ASR-Key (прямой доступ), либо в заголовке с Bearer (через шлюз)."""
+    if key:
+        return key
+    if authorization:
         scheme, _, value = authorization.partition(" ")
         if scheme.lower() == "bearer":
-            token = value.strip()
-    if token != API_KEY:
+            return value.strip()
+    return None
+
+
+def _auth(key: str | None, authorization: str | None = None) -> dict:
+    """Определить вызывающего: admin | legacy | key:<id>.
+
+    Порядок: админский токен (он же выдаёт ключи), legacy-токен шлюза, затем
+    персональный ключ из реестра по sha256. Пустой токен пропускаем только если
+    не настроено ни одного — режим локальной отладки.
+    """
+    token = _token_of(key, authorization)
+    if not token:
+        if not API_KEY and not ADMIN_TOKEN:
+            return {"ctx": "open", "key_id": None, "limits": {}}
+        raise HTTPException(status_code=401, detail="нужен ключ")
+    if ADMIN_TOKEN and secrets.compare_digest(token, ADMIN_TOKEN):
+        return {"ctx": "admin", "key_id": None, "limits": {}}
+    if API_KEY and secrets.compare_digest(token, API_KEY):
+        return {"ctx": "legacy", "key_id": None, "limits": {}}
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    with _db() as conn:
+        row = conn.execute(
+            "SELECT id, max_jobs_per_day, max_hours_per_day FROM api_keys "
+            "WHERE token_hash = ? AND revoked_at IS NULL", (digest,),
+        ).fetchone()
+    if row is None:
         raise HTTPException(status_code=401, detail="неверный ключ")
+    return {"ctx": "key", "key_id": row["id"],
+            "limits": {"jobs": row["max_jobs_per_day"], "hours": row["max_hours_per_day"]}}
 
 
 def _save_upload(file: UploadFile, dst: Path) -> None:
@@ -508,6 +614,13 @@ def _save_upload(file: UploadFile, dst: Path) -> None:
             out.write(chunk)
 
 
+def _keys_count() -> dict:
+    with _db() as conn:
+        row = conn.execute("SELECT count(*) AS total, "
+                           "sum(CASE WHEN revoked_at IS NULL THEN 1 ELSE 0 END) AS active FROM api_keys").fetchone()
+    return {"total": row["total"], "active": row["active"] or 0}
+
+
 @app.get("/health")
 def health() -> dict:
     with _db() as conn:
@@ -517,7 +630,7 @@ def health() -> dict:
             "sync_requests": _stats["sync"], "jobs_done": _stats["jobs"],
             "audio_s_total": round(float(_stats["audio_s"]), 1),
             "rtf_avg": round(float(_stats["elapsed_s"]) / float(_stats["audio_s"]), 3) if _stats["audio_s"] else None,
-            "jobs": counts, "threshold": DEFAULT_THRESHOLD,
+            "jobs": counts, "api_keys": _keys_count(), "threshold": DEFAULT_THRESHOLD,
             "min_cluster_s": MIN_CLUSTER_SEC, "merge_cos": MERGE_COS, "max_speakers": MAX_SPEAKERS}
 
 
@@ -544,7 +657,7 @@ async def openai_transcriptions(
     authorization: str | None = Header(default=None),
 ):
     """OpenAI-совместимый маршрут для коротких файлов. Через LiteLLM доходит только `text`."""
-    _check(x_asr_key, authorization)
+    ctx = _auth(x_asr_key, authorization)
     n_spk = _parse_speakers(speakers)
     thr = float(threshold) if threshold else DEFAULT_THRESHOLD
     with tempfile.TemporaryDirectory(prefix="diar-sync-") as work:
@@ -576,6 +689,25 @@ async def openai_transcriptions(
     return JSONResponse({"text": result["text"]})
 
 
+def _enforce_quota(ctx: dict) -> None:
+    """Суточные лимиты персонального ключа: число задач и часов аудио за 24 ч."""
+    key_id = ctx.get("key_id")
+    limits = ctx.get("limits") or {}
+    if not key_id or not limits:
+        return
+    since = time.time() - 86400
+    with _db() as conn:
+        jobs_24h = conn.execute("SELECT count(*) FROM jobs WHERE key_id=? AND created>?",
+                                (key_id, since)).fetchone()[0]
+        hours_24h = conn.execute(
+            "SELECT coalesce(sum(duration),0) FROM jobs WHERE key_id=? AND created>? AND status='done'",
+            (key_id, since)).fetchone()[0]
+    if limits.get("jobs") is not None and jobs_24h >= int(limits["jobs"]):
+        raise HTTPException(status_code=429, detail=f"лимит ключа: {limits['jobs']} задач в сутки")
+    if limits.get("hours") is not None and hours_24h >= float(limits["hours"]):
+        raise HTTPException(status_code=429, detail=f"лимит ключа: {limits['hours']} часов аудио в сутки")
+
+
 async def create_job(
     file: UploadFile = File(...),
     speakers: str = Form(""),
@@ -585,7 +717,8 @@ async def create_job(
     authorization: str | None = Header(default=None),
 ):
     """Асинхронная задача для длинных файлов: вернёт job_id, результат — GET /v1/jobs/{id}."""
-    _check(x_asr_key, authorization)
+    ctx = _auth(x_asr_key, authorization)
+    _enforce_quota(ctx)
     n_spk = _parse_speakers(speakers)
     thr = float(threshold) if threshold else DEFAULT_THRESHOLD
     job_id = uuid.uuid4().hex[:16]
@@ -597,8 +730,9 @@ async def create_job(
         shutil.rmtree(job_dir, ignore_errors=True)
         raise
     with _db() as conn:
-        conn.execute("INSERT INTO jobs(id, status, filename, speakers, threshold, created, dir) VALUES(?,?,?,?,?,?,?)",
-                     (job_id, "queued", file.filename, n_spk, thr, time.time(), str(job_dir)))
+        conn.execute("INSERT INTO jobs(id, status, filename, speakers, threshold, created, dir, key_id) "
+                     "VALUES(?,?,?,?,?,?,?,?)",
+                     (job_id, "queued", file.filename, n_spk, thr, time.time(), str(job_dir), ctx["key_id"]))
     _job_wakeup.set()
     log.info("задача %s: принята (%s, %.1f МБ)", job_id, file.filename, (job_dir / "source").stat().st_size / 1e6)
     return {"job_id": job_id, "status": "queued", "speakers_requested": n_spk, "threshold": thr}
@@ -645,6 +779,130 @@ def job_artifact(job_id: str, ext: str) -> PlainTextResponse:
     return PlainTextResponse(path.read_text(encoding="utf-8"))
 
 
+
+# ---------------------------------------------------------------- реестр API-ключей (только роль api)
+def _admin(ctx: dict) -> None:
+    if ctx.get("ctx") != "admin":
+        raise HTTPException(status_code=403, detail="нужен админский токен")
+
+
+def admin_stats(
+    days: int = 14,
+    x_asr_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+) -> dict:
+    """Статистика по суткам: запросы, задачи, часы аудио, ошибки — всего и по ключам."""
+    _admin(_auth(x_asr_key, authorization))
+    days = max(1, min(int(days), STATS_KEEP_DAYS))
+    since = time.time() - days * 86400
+    day_req, day_job = _day("ts"), _day("created")
+    with _db() as conn:
+        req = {r["d"]: dict(r) for r in conn.execute(
+            f"SELECT {day_req} AS d, count(*) AS requests, "
+            f"sum(CASE WHEN status>=400 THEN 1 ELSE 0 END) AS errors "
+            f"FROM api_requests WHERE ts>=? GROUP BY d ORDER BY d", (since,))}
+        jobs = {r["d"]: dict(r) for r in conn.execute(
+            f"SELECT {day_job} AS d, count(*) AS jobs, "
+            f"coalesce(sum(CASE WHEN status='done' THEN duration END),0) AS audio_s "
+            f"FROM jobs WHERE created>=? GROUP BY d ORDER BY d", (since,))}
+        by_key = [dict(r) for r in conn.execute(
+            "SELECT k.id, k.name, "
+            "  (SELECT count(*) FROM api_requests r WHERE r.key_id=k.id AND r.ts>=?) AS requests, "
+            "  (SELECT count(*) FROM jobs j WHERE j.key_id=k.id AND j.created>=?) AS jobs, "
+            "  (SELECT coalesce(sum(j.duration),0) FROM jobs j "
+            "     WHERE j.key_id=k.id AND j.created>=? AND j.status='done') AS audio_s "
+            "FROM api_keys k ORDER BY requests DESC", (since, since, since))]
+    dates = sorted(set(req) | set(jobs))
+    out_days = []
+    for d in dates:
+        r, j = req.get(d, {}), jobs.get(d, {})
+        out_days.append({
+            "date": d,
+            "requests": r.get("requests", 0),
+            "errors": r.get("errors", 0),
+            "jobs": j.get("jobs", 0),
+            "audio_h": round((j.get("audio_s") or 0) / 3600, 2),
+        })
+    for row in by_key:
+        row["audio_h"] = round((row.get("audio_s") or 0) / 3600, 2)
+        row.pop("audio_s", None)
+    return {
+        "tz_offset_hours": TZ_OFFSET_HOURS,
+        "days": out_days,
+        "by_key": by_key,
+        "totals": {
+            "requests": sum(d["requests"] for d in out_days),
+            "errors": sum(d["errors"] for d in out_days),
+            "jobs": sum(d["jobs"] for d in out_days),
+            "audio_h": round(sum(d["audio_h"] for d in out_days), 2),
+        },
+    }
+
+
+def _key_row(row: sqlite3.Row) -> dict:
+    since = time.time() - 86400
+    with _db() as conn:
+        jobs_24h, hours_24h = conn.execute(
+            "SELECT count(*), coalesce(sum(duration),0) FROM jobs WHERE key_id=? AND created>?",
+            (row["id"], since)).fetchone()
+    return {"id": row["id"], "name": row["name"], "owner": row["owner"],
+            "created": row["created"], "revoked_at": row["revoked_at"],
+            "max_jobs_per_day": row["max_jobs_per_day"], "max_hours_per_day": row["max_hours_per_day"],
+            "note": row["note"], "jobs_24h": jobs_24h, "hours_24h": round(hours_24h, 2),
+            "active": row["revoked_at"] is None}
+
+
+async def admin_create_key(
+    payload: dict,
+    x_asr_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+) -> JSONResponse:
+    """Выдать ключ. Токен показывается один раз, в базе лежит только sha256."""
+    _admin(_auth(x_asr_key, authorization))
+    name = (payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="нужно поле name")
+    token = "vr-" + secrets.token_urlsafe(32)
+    key_id = uuid.uuid4().hex[:12]
+    with _db() as conn:
+        conn.execute(
+            "INSERT INTO api_keys(id, name, owner, token_hash, created, max_jobs_per_day, max_hours_per_day, note) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (key_id, name, payload.get("owner"), hashlib.sha256(token.encode()).hexdigest(),
+             time.time(), payload.get("max_jobs_per_day"), payload.get("max_hours_per_day"),
+             payload.get("note")),
+        )
+    log.info("ключ %s выдан: %s", key_id, name)
+    return JSONResponse(status_code=201, content={"id": key_id, "name": name, "token": token})
+
+
+def admin_list_keys(
+    x_asr_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+) -> list[dict]:
+    """Список ключей с расходом за сутки. Токены не отдаются."""
+    _admin(_auth(x_asr_key, authorization))
+    with _db() as conn:
+        rows = conn.execute("SELECT * FROM api_keys ORDER BY created DESC").fetchall()
+    return [_key_row(r) for r in rows]
+
+
+def admin_revoke_key(
+    key_id: str,
+    x_asr_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+) -> dict:
+    """Отозвать ключ: дальнейшие запросы получат 401."""
+    _admin(_auth(x_asr_key, authorization))
+    with _db() as conn:
+        cur = conn.execute("UPDATE api_keys SET revoked_at=? WHERE id=? AND revoked_at IS NULL",
+                           (time.time(), key_id))
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="ключ не найден или уже отозван")
+    log.info("ключ %s отозван", key_id)
+    return {"id": key_id, "status": "revoked"}
+
+
 # ---------------------------------------------------------------- регистрация маршрутов по роли
 # Экземпляр sync не отдаёт /v1/jobs (404), экземпляр api не отдаёт транскрипцию:
 # границы задаются на уровне процесса, а не одним ufw-правилом на порт.
@@ -682,4 +940,24 @@ if API_ENABLED:
     app.add_api_route(
         "/v1/jobs/{job_id}/result.{ext}", job_artifact, methods=["GET"], tags=["jobs"],
         summary="Артефакт результата", description="`ext` = `txt` (текст с префиксами), `srt`, `rttm`.",
+    )
+    app.add_api_route(
+        "/admin/keys", admin_create_key, methods=["POST"], tags=["admin"], status_code=201,
+        summary="Выдать API-ключ",
+        description="Создаёт ключ с именем и необязательными суточными лимитами. "
+                    "Токен возвращается один раз; в базе хранится только sha256.",
+    )
+    app.add_api_route(
+        "/admin/keys", admin_list_keys, methods=["GET"], tags=["admin"],
+        summary="Список ключей", description="Без токенов; с расходом за последние 24 часа.",
+    )
+    app.add_api_route(
+        "/admin/keys/{key_id}/revoke", admin_revoke_key, methods=["POST"], tags=["admin"],
+        summary="Отозвать ключ", description="После отзыва запросы с этим ключом получают 401.",
+    )
+    app.add_api_route(
+        "/admin/stats", admin_stats, methods=["GET"], tags=["admin"],
+        summary="Статистика по суткам",
+        description="Запросы, ошибки, число задач и часы аудио за N суток (по умолчанию 14), "
+                    "всего и по ключам. Сутки считаются в часовом поясе из DIAR_TZ_OFFSET_HOURS.",
     )
