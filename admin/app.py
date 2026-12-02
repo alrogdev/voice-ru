@@ -146,39 +146,109 @@ async def _force_https(request: Request, call_next):
     return await call_next(request)
 
 CSS = """
-:root { --bg:#0f1216; --panel:#161b22; --border:#2a313c; --fg:#e6edf3; --muted:#8b949e;
-        --accent:#4493f8; --ok:#3fb950; --err:#f85149; }
+:root { --bg:#0f1216; --panel:#161b22; --panel2:#12171d; --border:#2a313c; --border2:#20252c;
+        --fg:#e6edf3; --muted:#8b949e; --accent:#4493f8; --ok:#3fb950; --err:#f85149; }
 * { box-sizing:border-box; }
-body { margin:0; padding:24px; background:var(--bg); color:var(--fg);
-       font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
-h1 { font-size:18px; margin:0 0 16px; font-weight:600; }
-h2 { font-size:14px; margin:0 0 12px; color:var(--muted); font-weight:500;
-     text-transform:uppercase; letter-spacing:.04em; }
-.panel { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; margin-bottom:16px; }
-label { display:block; font-size:12px; color:var(--muted); margin-bottom:4px; }
+body { margin:0; padding:28px 24px 48px; background:var(--bg); color:var(--fg);
+       font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+       -webkit-font-smoothing:antialiased; }
+.wrap { max-width:1180px; margin:0 auto; }
+h1 { font-size:20px; margin:0; font-weight:600; letter-spacing:-.01em; }
+h2 { font-size:12px; margin:0 0 14px; color:var(--muted); font-weight:600;
+     text-transform:uppercase; letter-spacing:.08em; }
+a { color:var(--accent); text-decoration:none; }
+a:hover { text-decoration:underline; }
+.panel { background:var(--panel); border:1px solid var(--border); border-radius:12px;
+         padding:18px 20px; margin-bottom:18px; }
+.panel-head { display:flex; justify-content:space-between; align-items:center; gap:12px;
+              flex-wrap:wrap; margin-bottom:14px; }
+.panel-head h2 { margin:0; }
+label { display:block; font-size:12px; color:var(--muted); margin-bottom:6px; font-weight:500; }
 input, button, select { font:inherit; color:var(--fg); background:#0d1117; border:1px solid var(--border);
-                        border-radius:6px; padding:7px 10px; }
+                        border-radius:8px; padding:8px 11px; min-width:0; }
 input { width:100%; }
-button { background:#21262d; cursor:pointer; }
-button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
-button.danger { color:var(--err); }
-.row { display:flex; gap:12px; flex-wrap:wrap; align-items:flex-end; }
-.row > div { flex:1 1 160px; }
-table { width:100%; border-collapse:collapse; font-size:13px; }
-th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--border); }
-th { color:var(--muted); font-size:12px; font-weight:500; text-transform:uppercase; }
-td.num { text-align:right; font-variant-numeric:tabular-nums; }
-.pill { padding:1px 8px; border-radius:999px; font-size:11px; border:1px solid var(--border); }
-.pill.on { color:var(--ok); border-color:#238636; }
-.pill.off { color:var(--err); border-color:#5a1f1f; }
-.banner { padding:10px 12px; border-radius:8px; margin-bottom:12px; background:#3d1418;
+input:focus, select:focus { outline:2px solid rgba(68,147,248,.35); border-color:var(--accent); }
+button { background:#21262d; cursor:pointer; white-space:nowrap; }
+button:hover { border-color:#3d4756; }
+button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:500; }
+button.primary:hover { background:#2f7fe0; border-color:#2f7fe0; }
+button.danger { color:var(--err); background:transparent; padding:5px 10px; font-size:13px;
+                border-color:transparent; }
+button.danger:hover { background:#3d1418; border-color:#5a1f1f; }
+.formgrid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)) auto; gap:12px; align-items:end; }
+.formgrid .submit button { padding:8px 18px; }
+.banner { padding:11px 14px; border-radius:8px; margin-bottom:14px; background:#3d1418;
           border:1px solid #5a1f1f; color:#ffb4ab; }
 .muted { color:var(--muted); }
 .token-box { background:#0d1117; border:1px dashed var(--accent); border-radius:8px; padding:12px;
              margin:12px 0; word-break:break-all; font-family:ui-monospace,Menlo,monospace; }
-.topbar { display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; }
-.bar { height:8px; background:#0d1117; border-radius:4px; overflow:hidden; }
-.bar > i { display:block; height:8px; background:var(--accent); }
+.topbar { display:flex; justify-content:space-between; align-items:center; gap:16px;
+          flex-wrap:wrap; margin-bottom:20px; }
+.topbar nav { display:flex; align-items:center; gap:10px; }
+.tablewrap { overflow-x:auto; border:1px solid var(--border); border-radius:10px; background:var(--panel2); }
+table { width:100%; border-collapse:separate; border-spacing:0; font-size:13.5px; }
+thead th { position:sticky; top:0; z-index:1; background:#1b2129; color:var(--muted);
+           font-size:11.5px; font-weight:600; text-transform:uppercase; letter-spacing:.06em;
+           text-align:center; padding:11px 12px; border-bottom:1px solid var(--border);
+           white-space:nowrap; }
+thead th .sub { display:block; margin-top:2px; font-size:10px; font-weight:400;
+                text-transform:none; letter-spacing:0; opacity:.75; }
+tbody td { text-align:center; vertical-align:middle; padding:11px 12px;
+           border-bottom:1px solid var(--border2); white-space:nowrap; }
+tbody tr:last-child td { border-bottom:0; }
+tbody tr:nth-child(even) { background:rgba(255,255,255,.018); }
+tbody tr:hover { background:rgba(68,147,248,.07); }
+td.num { font-variant-numeric:tabular-nums; }
+td.c-name { white-space:normal; overflow-wrap:break-word; min-width:140px; max-width:220px; }
+td.c-owner { white-space:normal; overflow-wrap:break-word; min-width:150px; max-width:280px; }
+.owner-sm { display:none; }
+@media (max-width:900px) {
+  th.c-created, td.c-created { display:none; }
+}
+@media (max-width:860px) {
+  th.c-owner, td.c-owner { display:none; }
+  .owner-sm { display:block; font-size:11.5px; color:var(--muted); margin-top:3px;
+              overflow-wrap:break-word; font-weight:400; }
+}
+td .pill { display:inline-block; }
+td.empty { padding:22px; color:var(--muted); }
+.bar-cell .bar { margin:0 auto; }
+.pill { padding:2px 9px; border-radius:999px; font-size:11px; line-height:1.5;
+        border:1px solid var(--border); white-space:nowrap; }
+.pill.on { color:var(--ok); border-color:#238636; background:rgba(63,185,80,.08); }
+.pill.off { color:var(--muted); border-color:#333b45; background:rgba(139,148,158,.06); }
+.stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-bottom:16px; }
+.stat { background:var(--panel2); border:1px solid var(--border); border-radius:10px; padding:12px 14px; }
+.stat span { display:block; font-size:11px; color:var(--muted); text-transform:uppercase;
+             letter-spacing:.06em; margin-bottom:2px; }
+.stat b { font-size:22px; font-weight:600; font-variant-numeric:tabular-nums; letter-spacing:-.01em; }
+.bar { height:7px; background:#0d1117; border-radius:4px; overflow:hidden; min-width:100px; }
+.bar > i { display:block; height:7px; background:var(--accent); border-radius:4px; }
+.bar-cell { width:150px; }
+.totals { margin:12px 2px 0; font-size:13px; color:var(--muted); }
+.login-wrap { min-height:calc(100vh - 76px); display:flex; align-items:center; justify-content:center; }
+.login-box { width:100%; max-width:380px; }
+.login-box .panel { padding:22px 24px; }
+.login-box h1 { margin-bottom:4px; }
+.login-box .hint { color:var(--muted); font-size:13px; margin:0 0 18px; }
+.login-box .field { margin-bottom:14px; }
+.login-box button.primary { width:100%; padding:9px; margin-top:4px; }
+textarea { color:var(--fg); }
+@media (max-width:820px) {
+  body { padding:20px 14px 36px; }
+  .formgrid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .formgrid .submit { grid-column:1/-1; }
+  .formgrid .submit button { width:100%; }
+  .stats { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .panel { padding:16px; }
+  .tablewrap { margin:0 -17px; border-radius:0; border-left:0; border-right:0; }
+  .tablewrap table { font-size:12.5px; }
+  .tablewrap th, .tablewrap td { padding:9px 8px; }
+}
+@media (max-width:520px) {
+  .formgrid { grid-template-columns:1fr; }
+  h1 { font-size:18px; }
+}
 """
 
 
@@ -200,24 +270,28 @@ def _page(body: str, title: str = "voice-ru · админка") -> HTMLResponse:
     return HTMLResponse(
         f"<!doctype html><html lang=ru><head><meta charset=utf-8>"
         f"<meta name=viewport content='width=device-width,initial-scale=1'>"
-        f"<title>{html.escape(title)}</title><style>{CSS}</style></head><body>{body}</body></html>"
+        f"<title>{html.escape(title)}</title><style>{CSS}</style></head>"
+        f"<body><div class=wrap>{body}</div></body></html>"
     )
 
 
 def _login_page(err: str = "") -> HTMLResponse:
     banner = f"<div class='banner'>{html.escape(err)}</div>" if err else ""
     return _page(f"""
-      <h1>voice-ru · вход</h1>
-      {banner}
-      <div class='panel' style='max-width:420px'>
-        <form method=post action=/login>
-          <label>Логин</label><input name=username autocomplete=username value="admin">
-          <div style='height:10px'></div>
-          <label>Пароль</label><input type=password name=password autocomplete=current-password>
-          <div style='height:14px'></div>
-          <button class=primary type=submit>Войти</button>
-        </form>
-      </div>""")
+      <div class=login-wrap><div class=login-box>
+        <h1>voice-ru</h1>
+        <p class=hint>Ключи API и статистика сервиса распознавания речи</p>
+        <div class=panel>
+          {banner}
+          <form method=post action=/login>
+            <div class=field><label>Логин</label>
+              <input name=username autocomplete=username value="admin"></div>
+            <div class=field><label>Пароль</label>
+              <input type=password name=password autocomplete=current-password autofocus></div>
+            <button class=primary type=submit>Войти</button>
+          </form>
+        </div>
+      </div></div>""")
 
 
 def _need_auth(request: Request) -> RedirectResponse | None:
@@ -241,6 +315,23 @@ def _fmt_date(ts: float | None) -> str:
     if not ts:
         return "—"
     return time.strftime("%d.%m.%y %H:%M", time.gmtime(ts + 3 * 3600))
+
+
+def _fmt_day(value: str) -> str:
+    """2026-12-02 → 02.12.2026: сервис отдаёт сутки в ISO."""
+    try:
+        year, month, day = value.split("-")
+        return f"{day}.{month}.{year}"
+    except ValueError:
+        return value
+
+
+SOFT_BREAK = "<wbr>"
+
+
+def _soft_email(value: str) -> str:
+    """Экранирует и разрешает перенос после @: длинный адрес не рвётся посередине слова."""
+    return html.escape(value).replace("@", "@" + SOFT_BREAK)
 
 
 @app.get("/health")
@@ -298,74 +389,98 @@ async def dashboard(request: Request, days: int = 14, err: str = "", ok: str = "
             revoke = (f"<form method=post action='/keys/{k['id']}/revoke' style='margin:0'>"
                       f"<input type=hidden name=csrf value='{csrf}'>"
                       f"<button class=danger>Отозвать</button></form>")
-        rows += (f"<tr><td>{html.escape(k['name'])}</td>"
-                 f"<td class=muted>{html.escape(k.get('owner') or '—')}</td>"
+        state = ("<span class='pill on'>активен</span>" if k.get("active")
+                 else "<span class='pill off'>отозван</span>")
+        rows += (f"<tr><td class=c-name>{html.escape(k['name'])}"
+                 f"<span class=owner-sm>{_soft_email(k.get('owner') or '—')}</span></td>"
+                 f"<td class='c-owner muted'>{_soft_email(k.get('owner') or '—')}</td>"
                  f"<td class=num>{k.get('jobs_24h', 0)}</td>"
                  f"<td class=num>{k.get('hours_24h', 0)}</td>"
-                 f"<td class='num muted'>{k.get('max_jobs_per_day') or '∞'} / {k.get('max_hours_per_day') or '∞'}</td>"
-                 f"<td class=muted>{_fmt_date(k.get('created'))}</td>"
-                 f"<td><span class='pill {'on' if k.get('active') else 'off'}'>"
-                 f"{'активен' if k.get('active') else 'отозван'}</span></td>"
-                 f"<td>{revoke}</td></tr>")
+                 f"<td class=num>{k.get('max_jobs_per_day') or '∞'}</td>"
+                 f"<td class=num>{k.get('max_hours_per_day') or '∞'}</td>"
+                 f"<td class='c-created muted'>{_fmt_date(k.get('created'))}</td>"
+                 f"<td>{state}</td><td>{revoke}</td></tr>")
     if not rows:
-        rows = "<tr><td colspan=8 class=muted>Ключей пока нет</td></tr>"
+        rows = "<tr><td colspan=9 class=empty>Ключей пока нет</td></tr>"
+    active_n = sum(1 for k in keys if k.get("active"))
 
-    days_rows, max_req = "", 1
-    for d in stats.get("days", []):
-        max_req = max(max_req, d["requests"])
-    for d in stats.get("days", []):
-        width = round(100 * d["requests"] / max_req)
-        days_rows += (f"<tr><td>{d['date']}</td><td class=num>{d['requests']}</td>"
-                      f"<td class=num>{d['errors']}</td><td class=num>{d['jobs']}</td>"
-                      f"<td class=num>{d['audio_h']}</td>"
-                      f"<td style='width:120px'><div class=bar><i style='width:{width}%'></i></div></td></tr>")
-    if not days_rows:
-        days_rows = "<tr><td colspan=6 class=muted>За период запросов не было</td></tr>"
+    day_list = stats.get("days", [])
+    max_req = max((d.get("requests", 0) for d in day_list), default=0) or 1
+    days_rows = "".join(
+        f"<tr><td>{_fmt_day(d.get('date', ''))}</td>"
+        f"<td class=num>{d.get('requests', 0)}</td>"
+        f"<td class=num>{d.get('errors', 0)}</td>"
+        f"<td class=num>{d.get('jobs', 0)}</td>"
+        f"<td class=num>{d.get('audio_h', 0)}</td>"
+        f"<td class=bar-cell><div class=bar><i style='width:"
+        f"{round(100 * d.get('requests', 0) / max_req)}%'></i></div></td></tr>"
+        for d in day_list
+    ) or "<tr><td colspan=6 class=empty>За период запросов не было</td></tr>"
 
     key_rows = "".join(
         f"<tr><td>{html.escape(k['name'])}</td><td class=num>{k['requests']}</td>"
         f"<td class=num>{k['jobs']}</td><td class=num>{k['audio_h']}</td></tr>"
         for k in stats.get("by_key", [])
-    ) or "<tr><td colspan=4 class=muted>—</td></tr>"
+    ) or "<tr><td colspan=4 class=empty>—</td></tr>"
     totals = stats.get("totals", {})
+    total_errors = totals.get("errors", sum(d.get("errors", 0) for d in day_list))
     banner = f"<div class='banner'>{html.escape(err)}</div>" if err else ""
 
     return _page(f"""
-      <div class=topbar><h1>voice-ru · ключи и статистика</h1>
-        <div><a href='/prompt' style='color:var(--accent);margin-right:16px'>Промпт для разработчика</a>
-        <form method=post action=/logout style='margin:0;display:inline'><button>Выйти</button></form></div></div>
+      <div class=topbar><h1>Ключи и статистика</h1>
+        <nav><a href='/prompt'>Промпт для разработчика</a>
+        <form method=post action=/logout style='margin:0'><button>Выйти</button></form></nav></div>
       {banner}
-      <div class=panel><h2>Новый ключ</h2>
+      <div class=panel>
+        <div class=panel-head><h2>Новый ключ</h2></div>
         <form method=post action=/keys>
           <input type=hidden name=csrf value='{csrf}'>
-          <div class=row>
+          <div class=formgrid>
             <div><label>Приложение</label><input name=name required placeholder=app-razgon></div>
             <div><label>Владелец</label><input name=owner placeholder=owner@example.com></div>
             <div><label>Задач в сутки</label><input name=max_jobs_per_day type=number min=1 placeholder='∞'></div>
             <div><label>Часов аудио в сутки</label><input name=max_hours_per_day type=number min=0.5 step=0.5 placeholder='∞'></div>
-            <div style='flex:0 0 auto'><button class=primary>Выдать</button></div>
+            <div class=submit><button class=primary>Выдать</button></div>
           </div>
         </form>
       </div>
-      <div class=panel><h2>Ключи</h2>
-        <table><thead><tr><th>Приложение</th><th>Владелец</th><th class=num>Задач/24ч</th>
-        <th class=num>Часов/24ч</th><th class=num>Лимиты</th><th>Создан</th><th>Статус</th><th></th></tr></thead>
-        <tbody>{rows}</tbody></table>
+      <div class=panel>
+        <div class=panel-head><h2>Ключи</h2>
+          <span class=muted>{len(keys)} всего · активно {active_n}</span></div>
+        <div class=tablewrap>
+          <table><thead><tr><th>Приложение</th><th class=c-owner>Владелец</th>
+          <th>Задач<span class=sub>за 24 ч</span></th><th>Часов<span class=sub>за 24 ч</span></th>
+          <th>Лимит задач<span class=sub>в сутки</span></th>
+          <th>Лимит часов<span class=sub>в сутки</span></th>
+          <th class=c-created>Создан</th><th>Статус</th><th></th></tr></thead>
+          <tbody>{rows}</tbody></table>
+        </div>
       </div>
-      <div class=panel><h2>Запросы по суткам</h2>
-        <form method=get action=/ style='margin-bottom:12px'>
-          <select name=days onchange="this.form.submit()">
-            {''.join(f"<option value={d} {'selected' if d == days else ''}>{d} дней</option>" for d in (7, 14, 30, 90))}
-          </select>
-        </form>
-        <table><thead><tr><th>Дата</th><th class=num>Запросы</th><th class=num>Ошибки</th>
-        <th class=num>Задачи</th><th class=num>Часы</th><th></th></tr></thead><tbody>{days_rows}</tbody></table>
-        <p class=muted>всего: {totals.get('requests', 0)} запросов, {totals.get('jobs', 0)} задач,
-        {totals.get('audio_h', 0)} ч</p>
+      <div class=panel>
+        <div class=panel-head><h2>Запросы по суткам</h2>
+          <form method=get action=/ style='margin:0'>
+            <select name=days onchange="this.form.submit()" aria-label=Период>
+              {''.join(f"<option value={d} {'selected' if d == days else ''}>{d} дней</option>" for d in (7, 14, 30, 90))}
+            </select>
+          </form>
+        </div>
+        <div class=stats>
+          <div class=stat><span>Запросы</span><b>{totals.get('requests', 0)}</b></div>
+          <div class=stat><span>Ошибки</span><b>{total_errors}</b></div>
+          <div class=stat><span>Задачи</span><b>{totals.get('jobs', 0)}</b></div>
+          <div class=stat><span>Часы аудио</span><b>{totals.get('audio_h', 0)}</b></div>
+        </div>
+        <div class=tablewrap>
+          <table><thead><tr><th>Дата</th><th>Запросы</th><th>Ошибки</th>
+          <th>Задачи</th><th>Часы</th><th>Динамика</th></tr></thead><tbody>{days_rows}</tbody></table>
+        </div>
       </div>
-      <div class=panel><h2>По ключам</h2>
-        <table><thead><tr><th>Ключ</th><th class=num>Запросы</th><th class=num>Задачи</th>
-        <th class=num>Часы</th></tr></thead><tbody>{key_rows}</tbody></table>
+      <div class=panel>
+        <div class=panel-head><h2>По ключам</h2></div>
+        <div class=tablewrap>
+          <table><thead><tr><th>Ключ</th><th>Запросы</th><th>Задачи</th>
+          <th>Часы</th></tr></thead><tbody>{key_rows}</tbody></table>
+        </div>
       </div>""")
 
 
@@ -378,16 +493,16 @@ def prompt_page(request: Request):
     text = PROMPT_TEMPLATE.format(base=base)
     body = f"""
       <div class=topbar><h1>Промпт для разработчика</h1>
-        <div><a href='/' style='color:var(--accent);margin-right:16px'>← к ключам</a>
-        <button type=button onclick="copyPrompt(this)">Скопировать</button></div></div>
+        <nav><a href='/'>← к ключам</a>
+        <button type=button onclick="copyPrompt(this)">Скопировать</button></nav></div>
       <div class=panel>
-        <p class=muted>Отдайте этот текст разработчику или ассистенту вместе с ключом
+        <p class=muted style='margin-top:0'>Отдайте этот текст разработчику или ассистенту вместе с ключом
         приложения. Машиночитаемая спецификация —
-        <a href='{base}/openapi.json' target=_blank style='color:var(--accent)'>{base}/openapi.json</a>,
-        интерактивная документация — <a href='{base}/docs' target=_blank style='color:var(--accent)'>{base}/docs</a>.</p>
+        <a href='{base}/openapi.json' target=_blank>{base}/openapi.json</a>,
+        интерактивная документация — <a href='{base}/docs' target=_blank>{base}/docs</a>.</p>
         <textarea id=promptText readonly style="width:100%;height:58vh;font-family:ui-monospace,Menlo,monospace;
-          background:#0d1117;border:1px solid var(--border);border-radius:8px;padding:12px;
-          color:var(--fg);white-space:pre;font-size:12.5px">{html.escape(text)}</textarea>
+          background:#0d1117;border:1px solid var(--border);border-radius:10px;padding:14px;
+          color:var(--fg);white-space:pre;font-size:12.5px;line-height:1.5">{html.escape(text)}</textarea>
       </div>
       <script>
         function copyPrompt(btn) {{
