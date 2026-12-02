@@ -49,8 +49,8 @@ SEG_MODEL = os.environ.get("DIAR_SEG_MODEL", str(MODELS_DIR / "pyannote-segmenta
 EMB_MODEL = os.environ.get("DIAR_EMB_MODEL", str(MODELS_DIR / "3dspeaker_campplus_en_voxceleb_16k.onnx"))
 
 DEFAULT_THRESHOLD = float(os.environ.get("DIAR_THRESHOLD", "0.65"))
-MIN_CLUSTER_SEC = float(os.environ.get("DIAR_MIN_CLUSTER_SEC", "3.0"))
-MERGE_COS = float(os.environ.get("DIAR_MERGE_COS", "0.90"))
+MIN_CLUSTER_SEC = float(os.environ.get("DIAR_MIN_CLUSTER_SEC", "15.0"))   # 3 с плодило «спикеров» из шума
+MERGE_COS = float(os.environ.get("DIAR_MERGE_COS", "0.80"))
 MAX_SPEAKERS = int(os.environ.get("DIAR_MAX_SPEAKERS", "12"))
 VAD_OVER_S = float(os.environ.get("GIGAAM_VAD_OVER_S", "25"))
 
