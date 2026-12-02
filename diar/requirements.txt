@@ -1,0 +1,10 @@
+# Диаризация: sherpa-onnx (pyannote segmentation + 3dspeaker) + GigaAM для текста.
+onnx-asr==0.12.0
+onnxruntime==1.32.0
+numpy==2.5.5
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+soundfile==0.14.0
+python-multipart==0.0.34
+huggingface-hub==2.5.0
+sherpa-onnx==2.0.3

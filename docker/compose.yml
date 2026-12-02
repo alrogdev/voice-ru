@@ -1,0 +1,40 @@
+# Справочный compose: две службы из одного образа.
+# Перед запуском: ./deploy/models/download.sh ./models   и   cp deploy/env.example .env
+#
+# ВНИМАНИЕ: публикация портов (ports:) вставляет правила в iptables в обход ufw.
+# Если доступ ограничен ufw, публикуйте порт на конкретный адрес (127.0.0.1 или адрес шлюза)
+# либо используйте ufw-docker. Подробнее — docs/DEPLOY.md.
+
+services:
+  asr:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: voice-ru:latest
+    command: >
+      uvicorn asr.gigaam_server:app --host 0.0.0.0 --port 8080 --workers 4 --no-access-log
+    env_file: [.env]
+    ports: ["127.0.0.1:8080:8080"]
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+    mem_limit: 3600m
+    restart: unless-stopped
+
+  diar:
+    image: voice-ru:latest
+    depends_on: [asr]
+    command: >
+      uvicorn diar.gigaam_diar:app --host 0.0.0.0 --port 8081 --no-access-log
+    env_file: [.env]
+    ports: ["127.0.0.1:8081:8081"]
+    volumes:
+      - ./models:/models:ro
+      - hf-cache:/root/.cache/huggingface
+      - jobs:/var/lib/gigaam-diar/jobs
+    mem_limit: 3500m
+    cpus: "5"
+    restart: unless-stopped
+
+volumes:
+  hf-cache:
+  jobs:

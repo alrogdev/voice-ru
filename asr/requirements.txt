@@ -1,0 +1,9 @@
+# ASR: GigaAM v3 через onnx-asr. Пины сняты с рабочего стенда.
+onnx-asr==0.12.0
+onnxruntime==1.30.0
+numpy==2.5.3
+fastapi==0.142.2
+uvicorn[standard]==0.54.0
+soundfile==0.14.0
+python-multipart==0.0.32
+huggingface-hub==2.0.0

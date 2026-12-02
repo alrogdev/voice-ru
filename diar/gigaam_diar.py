@@ -1,0 +1,624 @@
+"""GigaAM-diar: диаризация спикеров + транскрипция на CPU.
+
+Один процесс умеет две вещи:
+  1. Синхронный OpenAI-совместимый маршрут — для коротких файлов (так его видит LiteLLM).
+  2. Асинхронные задачи — для файлов до нескольких часов: POST /v1/jobs -> GET /v1/jobs/{id}.
+
+Движки:
+  * ASR — GigaAM v3 e2e CTC (int8, onnx-asr) + silero VAD;
+  * диаризация — sherpa-onnx: pyannote segmentation-3.0 + 3dspeaker campplus + AHC.
+
+Число спикеров: если задано (form-поле speakers), кластеризация идёт по нему;
+если нет — по порогу сходства (threshold), затем чистка кластеров.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import onnx_asr
+import sherpa_onnx
+import soundfile as sf
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.responses import JSONResponse, PlainTextResponse
+
+# ---------------------------------------------------------------- настройки
+MODEL = os.environ.get("GIGAAM_MODEL", "gigaam-v3-e2e-ctc")
+QUANT = os.environ.get("GIGAAM_QUANTIZATION", "int8")
+TARGET_SR = 16000
+API_KEY = os.environ.get("GIGAAM_API_KEY", "")
+
+MODELS_DIR = Path(os.environ.get("DIAR_MODELS_DIR", Path(__file__).resolve().parent / "models"))
+SEG_MODEL = os.environ.get("DIAR_SEG_MODEL", str(MODELS_DIR / "pyannote-segmentation-3.0" / "model.onnx"))
+EMB_MODEL = os.environ.get("DIAR_EMB_MODEL", str(MODELS_DIR / "3dspeaker_campplus_en_voxceleb_16k.onnx"))
+
+DEFAULT_THRESHOLD = float(os.environ.get("DIAR_THRESHOLD", "0.65"))
+MIN_CLUSTER_SEC = float(os.environ.get("DIAR_MIN_CLUSTER_SEC", "3.0"))
+MERGE_COS = float(os.environ.get("DIAR_MERGE_COS", "0.90"))
+MAX_SPEAKERS = int(os.environ.get("DIAR_MAX_SPEAKERS", "12"))
+VAD_OVER_S = float(os.environ.get("GIGAAM_VAD_OVER_S", "25"))
+
+MAX_SYNC_SEC = float(os.environ.get("DIAR_MAX_SYNC_SEC", "1200"))     # 20 мин: длиннее — через /v1/jobs
+MAX_UPLOAD_MB = float(os.environ.get("DIAR_MAX_UPLOAD_MB", "600"))
+JOBS_DIR = Path(os.environ.get("DIAR_JOBS_DIR", Path(__file__).resolve().parent / "jobs"))
+KEEP_HOURS = float(os.environ.get("DIAR_KEEP_HOURS", "48"))
+MAX_HOURS = float(os.environ.get("DIAR_MAX_HOURS", "6"))
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("gigaam-diar")
+
+app = FastAPI(title="GigaAM diarization", version="1.0")
+_lock = threading.Lock()                  # одна модель ASR/диаризации на процесс
+_stats: dict[str, Any] = {"sync": 0, "jobs": 0, "audio_s": 0.0, "elapsed_s": 0.0}
+
+# ---------------------------------------------------------------- модели
+def _load_models() -> None:
+    global asr, vad, embedder
+    t0 = time.time()
+    asr = onnx_asr.load_model(MODEL, quantization=QUANT)
+    vad = onnx_asr.load_vad("silero")
+    embedder = sherpa_onnx.SpeakerEmbeddingExtractor(
+        sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=EMB_MODEL)
+    )
+    log.info("модели загружены за %.1f с: %s (%s), diar=%s", time.time() - t0, MODEL, QUANT, Path(EMB_MODEL).name)
+
+
+asr = vad = embedder = None
+_load_models()
+
+
+# ---------------------------------------------------------------- аудио
+def _to_wav16k(src: Path, dst: Path) -> float:
+    """Любой контейнер -> wav 16 кГц моно. Возвращает длительность в секундах."""
+    if shutil.which("ffmpeg") is None:
+        raise RuntimeError("ffmpeg не установлен")
+    proc = subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-ac", "1", "-ar", str(TARGET_SR),
+         "-c:a", "pcm_s16le", str(dst)],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0 or not dst.exists():
+        raise RuntimeError(f"ffmpeg: {proc.stderr.strip()[:300]}")
+    with sf.SoundFile(str(dst)) as f:
+        return len(f) / f.samplerate
+
+
+def _read_wav(path: Path) -> np.ndarray:
+    data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    if sr != TARGET_SR:
+        raise RuntimeError(f"ожидался {TARGET_SR} Гц, получен {sr}")
+    return data[:, 0]
+
+
+# ---------------------------------------------------------------- ASR
+def _words(tokens: list[str] | None, times: list[float] | None, offset: float = 0.0) -> list[dict]:
+    """Токены CTC-BPE -> слова с абсолютными временами (см. gigaam_server.py)."""
+    out: list[dict] = []
+    cur, start, last, brk = "", None, 0.0, False
+    for tok, t in zip(tokens or [], times or []):
+        if not tok.strip():
+            if cur:
+                out.append({"start": round(offset + (start or 0.0), 2), "end": round(offset + last, 2), "text": cur})
+                cur, start = "", None
+            brk, last = True, t
+            continue
+        if cur and (brk or tok.startswith(" ")):
+            out.append({"start": round(offset + (start or 0.0), 2), "end": round(offset + last, 2), "text": cur})
+            cur, start = "", None
+        brk = False
+        if cur == "":
+            start = t
+        cur += tok.strip()
+        last = t
+    if cur:
+        out.append({"start": round(offset + (start or 0.0), 2), "end": round(offset + last, 2), "text": cur})
+    return out
+
+
+def _transcribe(audio: np.ndarray) -> list[dict]:
+    """GigaAM + VAD: сегменты с текстом, временами и словами. Вызывать под _lock."""
+    adapter = asr.with_vad(vad)
+    if len(audio) / TARGET_SR > VAD_OVER_S:
+        result = adapter.with_timestamps().recognize(audio, sample_rate=TARGET_SR)
+    else:                                              # покороче — один проход, слова отдельно
+        r = asr.with_timestamps().recognize(audio, sample_rate=TARGET_SR)
+        words = _words(r.tokens, r.timestamps)
+        return [{"start": words[0]["start"] if words else 0.0,
+                 "end": words[-1]["end"] if words else round(len(audio) / TARGET_SR, 2),
+                 "text": (r.text or "").strip(), "words": words}]
+    segments = []
+    for s in result:
+        segments.append({
+            "start": round(s.start, 2), "end": round(s.end, 2),
+            "text": (s.text or "").strip(),
+            "words": _words(getattr(s, "tokens", None), getattr(s, "timestamps", None), offset=s.start),
+        })
+    return segments
+
+
+# ---------------------------------------------------------------- диаризация
+def _diar_cfg(speakers: int | None, threshold: float):
+    return sherpa_onnx.OfflineSpeakerDiarizationConfig(
+        segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
+            pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(
+                model=SEG_MODEL, window_shift_ratio=0.1),
+        ),
+        embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=EMB_MODEL),
+        clustering=sherpa_onnx.FastClusteringConfig(
+            num_clusters=speakers if speakers else -1,
+            threshold=threshold,
+        ),
+        min_duration_on=0.3,
+        min_duration_off=0.5,
+    )
+
+
+def _embed(audio: np.ndarray, start: float, end: float) -> np.ndarray | None:
+    a = int(start * TARGET_SR)
+    b = int(end * TARGET_SR)
+    if b - a < int(0.25 * TARGET_SR):
+        return None
+    st = embedder.create_stream()
+    st.accept_waveform(TARGET_SR, audio[a:b])
+    st.input_finished()
+    if not embedder.is_ready(st):
+        return None
+    v = np.array(embedder.compute(st), dtype=np.float32)
+    n = np.linalg.norm(v)
+    return v / n if n else None
+
+
+def _postprocess(raw: list[tuple[float, float, int]], audio: np.ndarray, speakers: int | None) -> tuple[list[tuple[float, float, int]], list[dict]]:
+    """Чистка авто-кластеризации: мелкие кластеры -> ближайший крупный, затем слияние близких центроидов."""
+    if not raw:
+        return [], []
+    durs: dict[int, float] = {}
+    for s, e, k in raw:
+        durs[k] = durs.get(k, 0.0) + (e - s)
+
+    # 1) кластеры с речью меньше порога — обычно шум/«угу»: переносим в соседний по времени
+    small = {k for k, d in durs.items() if d < MIN_CLUSTER_SEC}
+    if speakers is None and small and len(small) < len(durs):
+        fixed: list[tuple[float, float, int]] = []
+        for i, (s, e, k) in enumerate(raw):
+            if k in small:
+                near = None
+                for j in range(1, len(raw)):
+                    for cand in (i - j, i + j):
+                        if 0 <= cand < len(raw) and raw[cand][2] not in small:
+                            near = raw[cand][2]
+                            break
+                    if near is not None:
+                        break
+                k = near if near is not None else k
+            fixed.append((s, e, k))
+        raw = fixed
+
+    # 2) слияние кластеров с близкими центроидами (лечит переразбиение авто-порога)
+    if speakers is None and MERGE_COS < 1.0:
+        keys = sorted({k for _, _, k in raw})
+        cents: dict[int, np.ndarray] = {}
+        for k in keys:
+            vecs = []
+            for s, e, kk in raw:
+                if kk != k:
+                    continue
+                v = _embed(audio, s, e)
+                if v is not None:
+                    vecs.append(v)
+                if len(vecs) >= 12:                # хватает для центроида, не считаем всё
+                    break
+            if vecs:
+                c = np.mean(vecs, axis=0)
+                n = np.linalg.norm(c)
+                if n:
+                    cents[k] = c / n
+        parent = {k: k for k in keys}
+
+        def find(x: int) -> int:
+            while parent[x] != x:
+                x = parent[x]
+            return x
+
+        for i, a in enumerate(keys):
+            for b in keys[i + 1:]:
+                if a in cents and b in cents and float(np.dot(cents[a], cents[b])) > MERGE_COS:
+                    ra, rb = find(a), find(b)
+                    if ra != rb:
+                        parent[rb] = ra
+        raw = [(s, e, find(k)) for s, e, k in raw]
+
+    # 3) если кластеров всё равно больше MAX_SPEAKERS — принудительно ограничиваем
+    keys = sorted({k for _, _, k in raw})
+    info = []
+    for k in keys:
+        d = sum(e - s for s, e, kk in raw if kk == k)
+        n = sum(1 for _, _, kk in raw if kk == k)
+        info.append({"cluster": k, "speech_s": round(d, 1), "segments": n})
+    if len(keys) > MAX_SPEAKERS:
+        ranking = {k: i for i, k in enumerate(sorted(keys, key=lambda x: -sum(e - s for s, e, kk in raw if kk == x)))}
+        raw = [(s, e, ranking[k] if ranking[k] < MAX_SPEAKERS else MAX_SPEAKERS - 1) for s, e, k in raw]
+
+    # 4) перенумеровать по первому появлению: SPEAKER_00, SPEAKER_01, ...
+    order: dict[int, int] = {}
+    out = []
+    for s, e, k in raw:
+        if k not in order:
+            order[k] = len(order)
+        out.append((s, e, order[k]))
+    return out, info
+
+
+def _diarize(audio: np.ndarray, speakers: int | None, threshold: float) -> tuple[list[tuple[float, float, int]], dict]:
+    cfg = _diar_cfg(speakers, threshold)
+    if not cfg.validate():
+        raise RuntimeError("конфиг диаризации не прошёл валидацию")
+    t0 = time.time()
+    sd = sherpa_onnx.OfflineSpeakerDiarization(cfg)
+    res = sd.process(audio).sort_by_start_time()
+    raw = [(float(r.start), float(r.end), int(r.speaker)) for r in res]
+    elapsed = time.time() - t0
+    segs, info = _postprocess(raw, audio, speakers)
+    return segs, {
+        "clusters_found": len({k for _, _, k in raw}),
+        "threshold": threshold,
+        "speakers_requested": speakers,
+        "diar_elapsed_s": round(elapsed, 1),
+        "clusters": info,
+    }
+
+
+# ---------------------------------------------------------------- сборка результата
+def _assign(segments: list[dict], turns: list[tuple[float, float, int]]) -> list[dict]:
+    """Каждому сегменту ASR — спикер по максимальному перекрытию с репликами диаризации."""
+    out = []
+    for seg in segments:
+        best, best_ov = None, 0.0
+        for s, e, k in turns:
+            ov = min(seg["end"], e) - max(seg["start"], s)
+            if ov > best_ov:
+                best, best_ov = k, ov
+        if best is None:                              # нет перекрытия: берём ближайшую по времени реплику
+            mid = (seg["start"] + seg["end"]) / 2
+            best = min(turns, key=lambda t: abs((t[0] + t[1]) / 2 - mid))[2] if turns else 0
+        seg = {**seg, "speaker": f"SPEAKER_{best:02d}"}
+        out.append(seg)
+    return out
+
+
+def _merge(segments: list[dict], gap: float = 1.5) -> list[dict]:
+    """Склеить соседние сегменты одного спикера (и близкие по времени) в реплики."""
+    merged: list[dict] = []
+    for seg in segments:
+        if (merged and merged[-1]["speaker"] == seg["speaker"]
+                and seg["start"] - merged[-1]["end"] <= gap):
+            merged[-1]["end"] = seg["end"]
+            merged[-1]["text"] = (merged[-1]["text"] + " " + seg["text"]).strip()
+            merged[-1]["words"].extend(seg.get("words") or [])
+        else:
+            merged.append({**seg, "words": list(seg.get("words") or [])})
+    return merged
+
+
+def _render_text(segments: list[dict]) -> str:
+    lines, cur, buf = [], None, []
+    for seg in segments:
+        if seg["speaker"] != cur:
+            if buf:
+                lines.append(f"{cur}: {' '.join(buf)}")
+            cur, buf = seg["speaker"], [seg["text"]]
+        else:
+            buf.append(seg["text"])
+    if buf:
+        lines.append(f"{cur}: {' '.join(buf)}")
+    return "\n".join(lines)
+
+
+def _srt(segments: list[dict]) -> str:
+    def ts(t: float) -> str:
+        h, m, s = int(t // 3600), int(t % 3600 // 60), t % 60
+        return f"{h:02d}:{m:02d}:{s:06.3f}".replace(".", ",")
+
+    return "\n".join(
+        f"{i}\n{ts(s['start'])} --> {ts(s['end'])}\n{s['speaker']}: {s['text']}\n"
+        for i, s in enumerate(segments, 1)
+    )
+
+
+def _rttm(turns: list[tuple[float, float, int]]) -> str:
+    return "".join(
+        f"SPEAKER audio 1 {s:.3f} {e - s:.3f} <NA> <NA> SPEAKER_{k:02d} <NA> <NA>\n"
+        for s, e, k in turns
+    )
+
+
+def process_file(path: Path, speakers: int | None, threshold: float) -> dict:
+    """Полный проход: декод -> диаризация -> ASR -> назначение спикеров.
+
+    Декод идёт без блокировки (ffmpeg), модели — под _lock: один процесс обслуживает
+    и синхронный маршрут, и очередь задач.
+    """
+    t0 = time.time()
+    with tempfile.TemporaryDirectory(prefix="diar-") as work:
+        wav = Path(work) / "in.wav"
+        duration = _to_wav16k(path, wav)
+        if duration > MAX_HOURS * 3600:
+            raise RuntimeError(f"запись {duration / 3600:.1f} ч длиннее лимита {MAX_HOURS:.0f} ч")
+        audio = _read_wav(wav)
+    with _lock:
+        turns, diar_meta = _diarize(audio, speakers, threshold)
+        segments = _merge(_assign(_transcribe(audio), turns))
+    elapsed = time.time() - t0
+    speakers_detected = sorted({s["speaker"] for s in segments})
+    result = {
+        "task": "transcribe",
+        "duration": round(duration, 2),
+        "speakers_detected": len(speakers_detected),
+        "speaker_labels": speakers_detected,
+        "segments": [{"start": s["start"], "end": s["end"], "speaker": s["speaker"],
+                      "text": s["text"], "words": s["words"]} for s in segments],
+        "turns": [{"start": s, "end": e, "speaker": f"SPEAKER_{k:02d}"} for s, e, k in turns],
+        "text": _render_text(segments),
+        "diarization": diar_meta,
+        "elapsed_s": round(elapsed, 1),
+        "rtf": round(elapsed / duration, 3) if duration else None,
+    }
+    return result
+
+
+# ---------------------------------------------------------------- очередь задач
+def _db() -> sqlite3.Connection:
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(JOBS_DIR / "jobs.db", timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("""CREATE TABLE IF NOT EXISTS jobs(
+        id TEXT PRIMARY KEY, status TEXT, filename TEXT, speakers INTEGER, threshold REAL,
+        created REAL, started REAL, finished REAL, duration REAL, speakers_detected INTEGER,
+        error TEXT, dir TEXT)""")
+    return conn
+
+
+def _worker() -> None:
+    while True:
+        try:
+            with _db() as conn:
+                row = conn.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
+            if not row:
+                _job_wakeup.wait(timeout=5)
+                _job_wakeup.clear()
+                continue
+            job_dir = Path(row["dir"])
+            src = job_dir / "source"
+            with _db() as conn:
+                conn.execute("UPDATE jobs SET status='running', started=? WHERE id=?", (time.time(), row["id"]))
+            log.info("задача %s: старт (%s)", row["id"], row["filename"])
+            try:
+                result = process_file(src, row["speakers"], row["threshold"])
+                (job_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+                (job_dir / "result.txt").write_text(result["text"], encoding="utf-8")
+                (job_dir / "result.srt").write_text(_srt(result["segments"]), encoding="utf-8")
+                (job_dir / "result.rttm").write_text(_rttm([(t["start"], t["end"], int(t["speaker"][-2:])) for t in result["turns"]]), encoding="utf-8")
+                with _db() as conn:
+                    conn.execute("UPDATE jobs SET status='done', finished=?, duration=?, speakers_detected=? WHERE id=?",
+                                 (time.time(), result["duration"], result["speakers_detected"], row["id"]))
+                _stats["jobs"] += 1
+                _stats["audio_s"] = float(_stats["audio_s"]) + result["duration"]
+                _stats["elapsed_s"] = float(_stats["elapsed_s"]) + result["elapsed_s"]
+                log.info("задача %s: готово, %.0f с аудио за %.0f с", row["id"], result["duration"], result["elapsed_s"])
+            except Exception as exc:                  # noqa: BLE001
+                log.exception("задача %s упала", row["id"])
+                with _db() as conn:
+                    conn.execute("UPDATE jobs SET status='failed', finished=?, error=? WHERE id=?",
+                                 (time.time(), str(exc)[:500], row["id"]))
+            finally:
+                if src.exists():
+                    src.unlink()
+        except Exception:                             # noqa: BLE001 — воркер не должен умирать
+            log.exception("ошибка воркера")
+            time.sleep(5)
+
+
+def _cleanup_once() -> None:
+    cutoff = time.time() - KEEP_HOURS * 3600
+    with _db() as conn:
+        for row in conn.execute("SELECT id, dir FROM jobs WHERE finished IS NOT NULL AND finished < ?", (cutoff,)):
+            shutil.rmtree(row["dir"], ignore_errors=True)
+            conn.execute("DELETE FROM jobs WHERE id=?", (row["id"],))
+
+
+def _cleanup_loop() -> None:
+    while True:
+        try:
+            _cleanup_once()
+        except Exception:                             # noqa: BLE001
+            log.exception("ошибка чистки задач")
+        time.sleep(3600)
+
+
+_job_wakeup = threading.Event()
+
+with _db() as _conn:                                  # задачи, прерванные рестартом, — обратно в очередь
+    _conn.execute("UPDATE jobs SET status='queued' WHERE status='running'")
+
+threading.Thread(target=_worker, name="diar-worker", daemon=True).start()
+threading.Thread(target=_cleanup_loop, name="cleanup", daemon=True).start()
+
+
+# ---------------------------------------------------------------- HTTP
+def _check(key: str | None, authorization: str | None = None) -> None:
+    if not API_KEY:
+        return
+    token = key
+    if not token and authorization:
+        scheme, _, value = authorization.partition(" ")
+        if scheme.lower() == "bearer":
+            token = value.strip()
+    if token != API_KEY:
+        raise HTTPException(status_code=401, detail="неверный ключ")
+
+
+def _save_upload(file: UploadFile, dst: Path) -> None:
+    """Потоковая запись: не держим файл в памяти (часовые записи бывают сотни МБ)."""
+    limit = int(MAX_UPLOAD_MB * 1024 * 1024)
+    size = 0
+    with dst.open("wb") as out:
+        while chunk := file.file.read(4 * 1024 * 1024):
+            size += len(chunk)
+            if size > limit:
+                out.close()
+                dst.unlink(missing_ok=True)
+                raise HTTPException(status_code=413, detail=f"файл больше {MAX_UPLOAD_MB:.0f} МБ")
+            out.write(chunk)
+
+
+@app.get("/health")
+def health() -> dict:
+    with _db() as conn:
+        counts = {r["status"]: r["count"] for r in conn.execute("SELECT status, count(*) AS count FROM jobs GROUP BY status")}
+    return {"status": "ok", "model": MODEL, "quantization": QUANT,
+            "sync_requests": _stats["sync"], "jobs_done": _stats["jobs"],
+            "audio_s_total": round(float(_stats["audio_s"]), 1),
+            "rtf_avg": round(float(_stats["elapsed_s"]) / float(_stats["audio_s"]), 3) if _stats["audio_s"] else None,
+            "jobs": counts, "threshold": DEFAULT_THRESHOLD,
+            "min_cluster_s": MIN_CLUSTER_SEC, "merge_cos": MERGE_COS, "max_speakers": MAX_SPEAKERS}
+
+
+def _parse_speakers(speakers: str | None) -> int | None:
+    if speakers in (None, "", "0"):
+        return None
+    try:
+        n = int(str(speakers))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="speakers должен быть целым числом") from None
+    if not 1 <= n <= MAX_SPEAKERS:
+        raise HTTPException(status_code=400, detail=f"speakers вне диапазона 1..{MAX_SPEAKERS}")
+    return n
+
+
+@app.post("/v1/audio/transcriptions")
+async def openai_transcriptions(
+    file: UploadFile = File(...),
+    model: str = Form(""),
+    language: str = Form(""),
+    response_format: str = Form("json"),
+    speakers: str = Form(""),
+    threshold: str = Form(""),
+    x_asr_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+):
+    """OpenAI-совместимый маршрут для коротких файлов. Через LiteLLM доходит только `text`."""
+    _check(x_asr_key, authorization)
+    n_spk = _parse_speakers(speakers)
+    thr = float(threshold) if threshold else DEFAULT_THRESHOLD
+    with tempfile.TemporaryDirectory(prefix="diar-sync-") as work:
+        src = Path(work) / "upload"
+        _save_upload(file, src)
+        # предварительная проверка длительности: синхронный маршрут — только короткие файлы
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                "-of", "csv=p=0", str(src)], capture_output=True, text=True)
+        try:
+            dur = float((probe.stdout or "0").strip() or 0)
+        except ValueError:
+            dur = 0.0
+        if dur > MAX_SYNC_SEC:
+            raise HTTPException(
+                status_code=413,
+                detail=f"файл {dur/60:.0f} мин длиннее лимита синхронного маршрута "
+                       f"({MAX_SYNC_SEC/60:.0f} мин): используйте POST /v1/jobs",
+            )
+        result = process_file(src, n_spk, thr)
+    _stats["sync"] = int(_stats["sync"]) + 1
+    if response_format == "text":
+        return PlainTextResponse(result["text"])
+    if response_format == "verbose_json":
+        return JSONResponse({"task": "transcribe", "language": language or "ru",
+                             "duration": result["duration"], "text": result["text"],
+                             "speakers_detected": result["speakers_detected"],
+                             "segments": result["segments"],
+                             "diarization": result["diarization"]})
+    return JSONResponse({"text": result["text"]})
+
+
+@app.post("/v1/jobs")
+async def create_job(
+    file: UploadFile = File(...),
+    speakers: str = Form(""),
+    threshold: str = Form(""),
+    meta: str = Form(""),
+    x_asr_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+):
+    """Асинхронная задача для длинных файлов: вернёт job_id, результат — GET /v1/jobs/{id}."""
+    _check(x_asr_key, authorization)
+    n_spk = _parse_speakers(speakers)
+    thr = float(threshold) if threshold else DEFAULT_THRESHOLD
+    job_id = uuid.uuid4().hex[:16]
+    job_dir = JOBS_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        _save_upload(file, job_dir / "source")
+    except HTTPException:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+    with _db() as conn:
+        conn.execute("INSERT INTO jobs(id, status, filename, speakers, threshold, created, dir) VALUES(?,?,?,?,?,?,?)",
+                     (job_id, "queued", file.filename, n_spk, thr, time.time(), str(job_dir)))
+    _job_wakeup.set()
+    log.info("задача %s: принята (%s, %.1f МБ)", job_id, file.filename, (job_dir / "source").stat().st_size / 1e6)
+    return {"job_id": job_id, "status": "queued", "speakers_requested": n_spk, "threshold": thr}
+
+
+def _job(job_id: str) -> sqlite3.Row:
+    with _db() as conn:
+        row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="задача не найдена")
+    return row
+
+
+@app.get("/v1/jobs")
+def list_jobs(limit: int = 20) -> list[dict]:
+    with _db() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT id, status, filename, speakers, duration, speakers_detected, created, finished, error "
+            "FROM jobs ORDER BY created DESC LIMIT ?", (min(limit, 100),))]
+
+
+@app.get("/v1/jobs/{job_id}")
+def job_status(job_id: str) -> dict:
+    row = dict(_job(job_id))
+    row.pop("dir", None)
+    if row["status"] == "running" and row["started"]:
+        row["running_s"] = round(time.time() - row["started"], 1)
+    return row
+
+
+@app.get("/v1/jobs/{job_id}/result")
+def job_result(job_id: str) -> JSONResponse:
+    row = _job(job_id)
+    path = Path(row["dir"]) / "result.json"
+    if row["status"] != "done" or not path.exists():
+        raise HTTPException(status_code=409, detail=f"результата ещё нет, статус: {row['status']}")
+    return JSONResponse(json.loads(path.read_text(encoding="utf-8")))
+
+
+@app.get("/v1/jobs/{job_id}/result.{ext}")
+def job_artifact(job_id: str, ext: str) -> PlainTextResponse:
+    row = _job(job_id)
+    if ext not in {"txt", "srt", "rttm"}:
+        raise HTTPException(status_code=400, detail="ext: txt | srt | rttm")
+    path = Path(row["dir"]) / f"result.{ext}"
+    if row["status"] != "done" or not path.exists():
+        raise HTTPException(status_code=409, detail=f"результата ещё нет, статус: {row['status']}")
+    return PlainTextResponse(path.read_text(encoding="utf-8"))

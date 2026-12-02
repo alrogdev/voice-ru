@@ -1,0 +1,93 @@
+# Развёртывание
+
+## Требования
+
+* Linux, 8 vCPU, ≥7 ГБ RAM, ≥3 ГБ диска (веса + временные файлы); GPU не нужен.
+* `ffmpeg` (декод m4a/aac), `libsndfile`, Python 3.12.
+* Сеть до huggingface.co при первом старте (веса GigaAM ~217 МБ) или заранее прогретый кэш.
+
+## Вариант 1: systemd (эталонный)
+
+```bash
+# 1. пользователь и каталоги
+useradd -r -s /usr/sbin/nologin gigaam || true
+install -d -o gigaam -g gigaam /srv/gigaam /srv/gigaam-diar /var/lib/gigaam-diar/jobs
+
+# 2. код (из этого репозитория)
+install -o gigaam -g gigaam -m 644 asr/gigaam_server.py  /srv/gigaam/
+install -o gigaam -g gigaam -m 644 diar/gigaam_diar.py   /srv/gigaam-diar/
+
+# 3. окружения
+python3 -m venv /srv/gigaam/venv      && /srv/gigaam/venv/bin/pip install -r asr/requirements.txt
+python3 -m venv /srv/gigaam-diar/venv && /srv/gigaam-diar/venv/bin/pip install -r diar/requirements.txt
+# если в системе нет python3-venv: curl -sS https://bootstrap.pypa.io/get-pip.py | /srv/.../venv/bin/python
+
+# 4. секреты
+install -o gigaam -g gigaam -m 600 deploy/env.example /srv/gigaam/.env
+$EDITOR /srv/gigaam/.env          # задать GIGAAM_API_KEY
+
+# 5. модели диаризации
+sudo -u gigaam ./deploy/models/download.sh /srv/gigaam-diar/models
+
+# 6. юниты
+install -m 644 deploy/gigaam.service deploy/gigaam-diar.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now gigaam gigaam-diar
+systemctl show gigaam-diar -p MemoryMax -p CPUQuota   # 3.5G / 500%
+curl -s localhost:8080/health && curl -s localhost:8081/health
+```
+
+### Сеть и ufw
+
+Порт 8080 — ASR, 8081 — диаризация. Оба слушают `0.0.0.0`, доступ закрывается
+ufw-списком источников (адреса шлюзов) и токеном. Пример:
+
+```bash
+ufw allow from <адрес-gateway> to any port 8081 proto tcp comment 'diar from gateway'
+```
+
+Проверка с постороннего адреса должна давать таймаут (`000`), а не `401`:
+`401` означает, что пакет дошёл и его отсёк только токен.
+
+## Вариант 2: Docker
+
+```bash
+cp docker/compose.yml . && cp deploy/env.example .env
+./deploy/models/download.sh ./models
+docker compose -f compose.yml up -d --build
+```
+
+**Важно:** публикация портов (`ports:`) в Docker вставляет правила в iptables в
+обход ufw — порт окажется доступен всем, даже если ufw его не разрешает.
+В `compose.yml` поэтому порты публикуются только на `127.0.0.1`. Если сервис
+должен быть доступен снаружи, публикуйте на конкретный адрес или используйте
+`ufw-docker`.
+
+## Обновление
+
+```bash
+systemctl stop gigaam-diar
+install -m 644 diar/gigaam_diar.py /srv/gigaam-diar/
+systemctl start gigaam-diar && curl -s localhost:8081/health
+```
+
+Незавершённые задачи при рестарте возвращаются в очередь автоматически.
+Откат: вернуть предыдущую копию файла и перезапустить юнит.
+
+## Диагностика
+
+| Симптом | Причина |
+|---|---|
+| `413` на синхронном маршруте | файл длиннее `DIAR_MAX_SYNC_SEC` — используйте `/v1/jobs` |
+| `409` на `/result` | задача ещё не `done` |
+| лишний спикер в отчёте | порог `DIAR_THRESHOLD` низковат: поднять на 0.05 |
+| двое слиты в одного | порог высок: понизить или передать `speakers=N` |
+| `RuntimeError: ffmpeg` | не установлен ffmpeg или формат не декодируется |
+| пустой текст | в записи нет речи: VAD молчание отбрасывает (это не ошибка) |
+
+## Ресурсы на длинных записях
+
+Часовая запись: ~9 мин диаризации + ~4 мин ASR (при RTFx 16). Четырёхчасовая —
+~50 мин суммарно, пик RAM ≈ 1 ГБ на массив 16 кГц float32 плюс модели.
+Обрабатывается одна задача за раз; синхронные запросы в это время стоят в очереди
+за мьютексом моделей — для коротких сообщений держите отдельный процесс `asr`.
