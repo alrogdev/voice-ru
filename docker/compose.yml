@@ -25,6 +25,8 @@ services:
     depends_on: [asr]
     command: >
       uvicorn diar.gigaam_diar:app --host 0.0.0.0 --port 8081 --no-access-log
+    environment:
+      DIAR_ROLE: sync
     env_file: [.env]
     ports: ["127.0.0.1:8081:8081"]
     volumes:
@@ -32,6 +34,23 @@ services:
       - hf-cache:/root/.cache/huggingface
       - jobs:/var/lib/gigaam-diar/jobs
     mem_limit: 3500m
+    cpus: "5"
+    restart: unless-stopped
+
+  diar-api:
+    image: voice-ru:latest
+    depends_on: [asr]
+    command: >
+      uvicorn diar.gigaam_diar:app --host 0.0.0.0 --port 8082 --no-access-log
+    environment:
+      DIAR_ROLE: api
+    env_file: [.env]
+    ports: ["127.0.0.1:8082:8082"]
+    volumes:
+      - ./models:/models:ro
+      - hf-cache:/root/.cache/huggingface
+      - jobs:/var/lib/gigaam-diar/jobs
+    mem_limit: 3000m
     cpus: "5"
     restart: unless-stopped
 

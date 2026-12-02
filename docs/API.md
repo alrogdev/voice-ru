@@ -27,7 +27,13 @@ multipart: `file`, `model` (игнорируется), `language` (эхо в о�
 Порог VAD `GIGAAM_VAD_OVER_S` (25 с): длиннее — автоматически режется silero VAD.
 Лимит файла 200 МБ, больше — `413`.
 
-## Диаризация (порт 8081) — `diar/gigaam_diar.py`
+## Диаризация — `diar/gigaam_diar.py`, две роли
+
+Один код, два процесса: `DIAR_ROLE=sync` (порт 8081, только `/v1/audio/transcriptions`)
+и `DIAR_ROLE=api` (порт 8082, только `/v1/jobs*`). Запрос не своей роли — `404`.
+`GET /health` есть у обоих и показывает `role`, `sync_enabled`, `api_enabled`.
+
+### Синхронная роль (порт 8081, доступ — только шлюзу)
 
 ### `POST /v1/audio/transcriptions`
 multipart: `file`, `response_format`, `speakers` (int, необязательно),
@@ -43,6 +49,8 @@ multipart: `file`, `response_format`, `speakers` (int, необязательн�
 `speakers_requested`, `diar_elapsed_s`, `clusters[{cluster, speech_s, segments}]`.
 Ограничения: длительность ≤ `DIAR_MAX_SYNC_SEC` (20 мин), иначе `413` с подсказкой
 использовать `/v1/jobs`; размер ≤ `DIAR_MAX_UPLOAD_MB` (600 МБ).
+
+### Асинхронная роль (порт 8082, внешний доступ по токену и ACL)
 
 ### `POST /v1/jobs`
 multipart: `file`, `speakers`, `threshold`.

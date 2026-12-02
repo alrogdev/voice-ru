@@ -1,5 +1,5 @@
 [Unit]
-Description=GigaAM diarization + transcription (sync /v1 + async /v1/jobs)
+Description=GigaAM diarization for LiteLLM (sync /v1/audio/transcriptions only)
 After=network-online.target
 Wants=network-online.target
 
@@ -10,6 +10,7 @@ Group=gigaam
 WorkingDirectory=/srv/gigaam-diar
 Environment=PYTHONUNBUFFERED=1
 Environment=OMP_NUM_THREADS=2
+Environment=DIAR_ROLE=sync
 Environment=GIGAAM_MODEL=gigaam-v3-e2e-ctc
 Environment=GIGAAM_QUANTIZATION=int8
 Environment=DIAR_MODELS_DIR=/srv/gigaam-diar/models

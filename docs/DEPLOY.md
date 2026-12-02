@@ -39,11 +39,24 @@ curl -s localhost:8080/health && curl -s localhost:8081/health
 
 ### Сеть и ufw
 
-Порт 8080 — ASR, 8081 — диаризация. Оба слушают `0.0.0.0`, доступ закрывается
-ufw-списком источников (адреса шлюзов) и токеном. Пример:
+Порты: `8080` — ASR, `8081` — диаризация для шлюза, `8082` — публичный API
+длинных записей. Все слушают `0.0.0.0`; доступ закрывается ufw и токеном.
 
 ```bash
-ufw allow from <адрес-gateway> to any port 8081 proto tcp comment 'diar from gateway'
+# шлюз: транскрипция и синхронная диаризация — только ему
+ufw allow from <gateway-ip> to any port 8080 proto tcp
+ufw allow from <gateway-ip> to any port 8081 proto tcp
+# публичный API длинных записей: подсеть потребителя + адреса доверенных хостов
+ufw allow from 203.0.113.0/24 to any port 8082 proto tcp
+ufw allow from <trusted-host-ip> to any port 8082 proto tcp
+```
+
+Экземпляры поднимаются двумя юнитами с разными ролями:
+
+```bash
+systemctl enable --now gigaam-diar gigaam-diar-api      # 8081 sync, 8082 api
+curl -s localhost:8081/health                           # "role":"sync"
+curl -s localhost:8082/health                           # "role":"api"
 ```
 
 Проверка с постороннего адреса должна давать таймаут (`000`), а не `401`:

@@ -1,0 +1,28 @@
+[Unit]
+Description=GigaAM diarization API for long recordings (async /v1/jobs, token + IP ACL)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=gigaam
+Group=gigaam
+WorkingDirectory=/srv/gigaam-diar
+Environment=PYTHONUNBUFFERED=1
+Environment=OMP_NUM_THREADS=2
+Environment=DIAR_ROLE=api
+Environment=GIGAAM_MODEL=gigaam-v3-e2e-ctc
+Environment=GIGAAM_QUANTIZATION=int8
+Environment=DIAR_MODELS_DIR=/srv/gigaam-diar/models
+Environment=DIAR_JOBS_DIR=/var/lib/gigaam-diar/jobs
+Environment=DIAR_THRESHOLD=0.65
+Environment=DIAR_MAX_HOURS=6
+EnvironmentFile=-/srv/gigaam/.env
+ExecStart=/srv/gigaam-diar/venv/bin/uvicorn gigaam_diar:app --host 0.0.0.0 --port 8082 --no-access-log
+Restart=always
+RestartSec=3
+MemoryMax=3000M
+CPUQuota=500%
+
+[Install]
+WantedBy=multi-user.target

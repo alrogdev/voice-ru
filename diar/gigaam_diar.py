@@ -55,6 +55,16 @@ JOBS_DIR = Path(os.environ.get("DIAR_JOBS_DIR", Path(__file__).resolve().parent 
 KEEP_HOURS = float(os.environ.get("DIAR_KEEP_HOURS", "48"))
 MAX_HOURS = float(os.environ.get("DIAR_MAX_HOURS", "6"))
 
+# Роль экземпляра: два процесса на двух портах с разными сетевыми границами.
+#   sync — только OpenAI-маршрут для LiteLLM (порт 8081, доступ лишь шлюзу);
+#   api  — только асинхронные задачи для внешних потребителей (порт 8082, токен + ACL);
+#   all  — оба набора (локальная отладка).
+ROLE = os.environ.get("DIAR_ROLE", "all").strip().lower()
+if ROLE not in {"all", "sync", "api"}:
+    raise SystemExit(f"DIAR_ROLE должен быть all|sync|api, получено {ROLE!r}")
+SYNC_ENABLED = ROLE in {"all", "sync"}
+API_ENABLED = ROLE in {"all", "api"}
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("gigaam-diar")
 
@@ -451,8 +461,9 @@ _job_wakeup = threading.Event()
 with _db() as _conn:                                  # задачи, прерванные рестартом, — обратно в очередь
     _conn.execute("UPDATE jobs SET status='queued' WHERE status='running'")
 
-threading.Thread(target=_worker, name="diar-worker", daemon=True).start()
-threading.Thread(target=_cleanup_loop, name="cleanup", daemon=True).start()
+if API_ENABLED:                                       # очередь и чистка — только у экземпляра с /v1/jobs
+    threading.Thread(target=_worker, name="diar-worker", daemon=True).start()
+    threading.Thread(target=_cleanup_loop, name="cleanup", daemon=True).start()
 
 
 # ---------------------------------------------------------------- HTTP
@@ -486,7 +497,8 @@ def _save_upload(file: UploadFile, dst: Path) -> None:
 def health() -> dict:
     with _db() as conn:
         counts = {r["status"]: r["count"] for r in conn.execute("SELECT status, count(*) AS count FROM jobs GROUP BY status")}
-    return {"status": "ok", "model": MODEL, "quantization": QUANT,
+    return {"status": "ok", "role": ROLE, "sync_enabled": SYNC_ENABLED, "api_enabled": API_ENABLED,
+            "model": MODEL, "quantization": QUANT,
             "sync_requests": _stats["sync"], "jobs_done": _stats["jobs"],
             "audio_s_total": round(float(_stats["audio_s"]), 1),
             "rtf_avg": round(float(_stats["elapsed_s"]) / float(_stats["audio_s"]), 3) if _stats["audio_s"] else None,
@@ -506,7 +518,6 @@ def _parse_speakers(speakers: str | None) -> int | None:
     return n
 
 
-@app.post("/v1/audio/transcriptions")
 async def openai_transcriptions(
     file: UploadFile = File(...),
     model: str = Form(""),
@@ -550,7 +561,6 @@ async def openai_transcriptions(
     return JSONResponse({"text": result["text"]})
 
 
-@app.post("/v1/jobs")
 async def create_job(
     file: UploadFile = File(...),
     speakers: str = Form(""),
@@ -587,7 +597,6 @@ def _job(job_id: str) -> sqlite3.Row:
     return row
 
 
-@app.get("/v1/jobs")
 def list_jobs(limit: int = 20) -> list[dict]:
     with _db() as conn:
         return [dict(r) for r in conn.execute(
@@ -595,7 +604,6 @@ def list_jobs(limit: int = 20) -> list[dict]:
             "FROM jobs ORDER BY created DESC LIMIT ?", (min(limit, 100),))]
 
 
-@app.get("/v1/jobs/{job_id}")
 def job_status(job_id: str) -> dict:
     row = dict(_job(job_id))
     row.pop("dir", None)
@@ -604,7 +612,6 @@ def job_status(job_id: str) -> dict:
     return row
 
 
-@app.get("/v1/jobs/{job_id}/result")
 def job_result(job_id: str) -> JSONResponse:
     row = _job(job_id)
     path = Path(row["dir"]) / "result.json"
@@ -613,7 +620,6 @@ def job_result(job_id: str) -> JSONResponse:
     return JSONResponse(json.loads(path.read_text(encoding="utf-8")))
 
 
-@app.get("/v1/jobs/{job_id}/result.{ext}")
 def job_artifact(job_id: str, ext: str) -> PlainTextResponse:
     row = _job(job_id)
     if ext not in {"txt", "srt", "rttm"}:
@@ -622,3 +628,16 @@ def job_artifact(job_id: str, ext: str) -> PlainTextResponse:
     if row["status"] != "done" or not path.exists():
         raise HTTPException(status_code=409, detail=f"результата ещё нет, статус: {row['status']}")
     return PlainTextResponse(path.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------- регистрация маршрутов по роли
+# Экземпляр sync не отдаёт /v1/jobs (404), экземпляр api не отдаёт транскрипцию:
+# границы задаются на уровне процесса, а не одним ufw-правилом на порт.
+if SYNC_ENABLED:
+    app.add_api_route("/v1/audio/transcriptions", openai_transcriptions, methods=["POST"])
+if API_ENABLED:
+    app.add_api_route("/v1/jobs", create_job, methods=["POST"])
+    app.add_api_route("/v1/jobs", list_jobs, methods=["GET"])
+    app.add_api_route("/v1/jobs/{job_id}", job_status, methods=["GET"])
+    app.add_api_route("/v1/jobs/{job_id}/result", job_result, methods=["GET"])
+    app.add_api_route("/v1/jobs/{job_id}/result.{ext}", job_artifact, methods=["GET"])
