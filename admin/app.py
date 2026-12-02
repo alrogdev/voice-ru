@@ -20,6 +20,7 @@ import math
 import os
 import re
 import secrets
+import threading
 import time
 from urllib.parse import quote
 
@@ -287,16 +288,17 @@ def _csrf_ok(request: Request, value: str) -> bool:
     return bool(value) and hmac.compare_digest(value.encode(), expected.encode())
 
 
-def _page(body: str, title: str = "voice-ru · админка") -> HTMLResponse:
+def _page(body: str, title: str = "voice-ru · админка", status: int = 200) -> HTMLResponse:
     return HTMLResponse(
         f"<!doctype html><html lang=ru><head><meta charset=utf-8>"
         f"<meta name=viewport content='width=device-width,initial-scale=1'>"
         f"<title>{html.escape(title)}</title><style>{CSS}</style></head>"
-        f"<body><div class=wrap>{body}</div></body></html>"
+        f"<body><div class=wrap>{body}</div></body></html>",
+        status_code=status,
     )
 
 
-def _login_page(err: str = "") -> HTMLResponse:
+def _login_page(err: str = "", status: int = 200) -> HTMLResponse:
     banner = f"<div class='banner'>{html.escape(err)}</div>" if err else ""
     return _page(f"""
       <div class=login-wrap><div class=login-box>
@@ -312,7 +314,7 @@ def _login_page(err: str = "") -> HTMLResponse:
             <button class=primary type=submit>Войти</button>
           </form>
         </div>
-      </div></div>""")
+      </div></div>""", status=status)
 
 
 def _need_auth(request: Request) -> RedirectResponse | None:
@@ -322,6 +324,41 @@ def _need_auth(request: Request) -> RedirectResponse | None:
 def _redirect_error(message) -> RedirectResponse:
     """Текст ошибки — в query через URL-кодирование; HTML-экранирование делает шаблон."""
     return RedirectResponse(f"/?err={quote(str(message), safe='')}", status_code=303)
+
+
+# --- защита входа от перебора: 5 неудач за 10 минут — пауза на 10 минут (на процесс)
+LOGIN_LIMIT = 5
+LOGIN_WINDOW = 600.0
+LOGIN_PAUSE = 600.0
+_login_fails: dict[str, list[float]] = {}
+_login_lock = threading.Lock()
+
+
+def _client_ip(request: Request) -> str:
+    return (request.client.host if request.client else "") or "unknown"
+
+
+def _login_wait(ip: str) -> float:
+    """Сколько секунд ещё нельзя пробовать (0 — можно)."""
+    now = time.monotonic()
+    with _login_lock:
+        fails = [t for t in _login_fails.get(ip, []) if now - t < LOGIN_WINDOW]
+        if fails:
+            _login_fails[ip] = fails
+        else:
+            _login_fails.pop(ip, None)
+        if len(fails) >= LOGIN_LIMIT:
+            return max(0.0, LOGIN_PAUSE - (now - fails[-1]))
+    return 0.0
+
+
+def _login_note(ip: str, ok: bool) -> None:
+    now = time.monotonic()
+    with _login_lock:
+        if ok:
+            _login_fails.pop(ip, None)
+        else:
+            _login_fails.setdefault(ip, []).append(now)
 
 
 async def _api(method: str, path: str, **kwargs) -> tuple[int, dict | list | None]:
@@ -337,14 +374,14 @@ async def _api(method: str, path: str, **kwargs) -> tuple[int, dict | list | Non
         return res.status_code, None
 
 
-def _fmt_date(ts) -> str:
+def _fmt_date(ts, tz_hours: int = 3) -> str:
     try:
         value = float(ts or 0)
     except (TypeError, ValueError):
         return "—"
     if not value:
         return "—"
-    return time.strftime("%d.%m.%y %H:%M", time.gmtime(value + 3 * 3600))
+    return time.strftime("%d.%m.%y %H:%M", time.gmtime(value + tz_hours * 3600))
 
 
 def _fmt_day(value) -> str:
@@ -407,11 +444,19 @@ def login_form(request: Request):
 
 @app.post("/login")
 def login(request: Request, username: str = Form(""), password: str = Form("")):
+    ip = _client_ip(request)
+    wait = _login_wait(ip)
+    if wait:
+        return _login_page(
+            f"Слишком много неудачных попыток. Повторите через {max(1, round(wait / 60))} мин.",
+            status=429)
     user = username.strip()
     if hmac.compare_digest(user.encode(), ADMIN_USER.encode()) and _verify(password):
+        _login_note(ip, True)
         request.session["u"] = user
         request.session["csrf"] = secrets.token_hex(16)
         return RedirectResponse("/", status_code=303)
+    _login_note(ip, False)
     return _login_page("Неверный логин или пароль")
 
 
@@ -431,7 +476,8 @@ async def dashboard(request: Request, days: int = 14, err: str = ""):
         keys_status, keys = await _api("GET", "/admin/keys")
         stats_status, stats = await _api("GET", f"/admin/stats?days={days}")
     except Exception as exc:                           # noqa: BLE001
-        return _page(f"<div class='banner'>Сервис недоступен: {html.escape(str(exc))}</div>")
+        reason = str(exc).strip() or type(exc).__name__
+        return _page(f"<div class='banner'>Сервис недоступен: {html.escape(reason)}</div>")
 
     problems = []
     if keys_status != 200 or not isinstance(keys, list):
@@ -440,6 +486,7 @@ async def dashboard(request: Request, days: int = 14, err: str = ""):
     if stats_status != 200 or not isinstance(stats, dict):
         problems.append(f"статистика: HTTP {stats_status}")
         stats = {}
+    tz = max(-12, min(14, int(_float(stats.get("tz_offset_hours", 3)))))
 
     rows = ""
     for k in keys:
@@ -459,7 +506,7 @@ async def dashboard(request: Request, days: int = 14, err: str = ""):
                  f"<td class=num>{_num(k.get('hours_24h'))}</td>"
                  f"<td class=num>{_limit(k.get('max_jobs_per_day'))}</td>"
                  f"<td class=num>{_limit(k.get('max_hours_per_day'))}</td>"
-                 f"<td class='c-created muted'>{_fmt_date(k.get('created'))}</td>"
+                 f"<td class='c-created muted'>{_fmt_date(k.get('created'), tz)}</td>"
                  f"<td>{state}</td><td>{revoke}</td></tr>")
     if not rows:
         rows = "<tr><td colspan=9 class=empty>Ключей пока нет</td></tr>"
@@ -474,7 +521,8 @@ async def dashboard(request: Request, days: int = 14, err: str = ""):
         f"<td class=num>{_num(d.get('errors'), 0)}</td>"
         f"<td class=num>{_num(d.get('jobs'), 0)}</td>"
         f"<td class=num>{_num(d.get('audio_h'))}</td>"
-        f"<td class=bar-cell><div class=bar><i style='width:"
+        f"<td class=bar-cell><div class=bar role=img aria-label='"
+        f"{_num(d.get('requests'), 0)} запросов'><i style='width:"
         f"{round(100 * _float(d.get('requests')) / max_req)}%'></i></div></td></tr>"
         for d in day_list
     ) or "<tr><td colspan=6 class=empty>За период запросов не было</td></tr>"
@@ -630,11 +678,23 @@ async def create_key(
             и выдайте новый — иначе в реестре останется ключ, которым никто не пользуется.</p>
             <p><a href='/'>← вернуться к списку</a></p>
           </div>""")
+    # Redirect-after-post: F5 на странице токена не создаёт второй ключ.
+    request.session["created"] = {"token": token, "id": data.get("id"), "name": data.get("name")}
+    return RedirectResponse("/keys/created", status_code=303)
+
+
+@app.get("/keys/created", response_class=HTMLResponse)
+def created_key(request: Request):
+    if redir := _need_auth(request):
+        return redir
+    data = request.session.pop("created", None)
+    if not isinstance(data, dict) or not data.get("token"):
+        return RedirectResponse("/", status_code=303)
     return _page(f"""
       <h1>Ключ создан</h1>
       <div class=panel>
         <p>Скопируйте токен сейчас — второй раз он не покажется.</p>
-        <div class=token-box>{html.escape(token)}</div>
+        <div class=token-box>{html.escape(str(data['token']))}</div>
         <p class=muted>Приложение: {html.escape(str(data.get('name') or '—'))} · id {html.escape(str(data.get('id') or '—'))}</p>
         <p><a href='/'>← вернуться к списку</a></p>
       </div>""")
