@@ -1,0 +1,22 @@
+# TLS-терминатор voice-ru: наружу только он.
+# Сертификат — Let's Encrypt по HTTP-01 (порт 80), продлевается сам.
+{
+	# контакт для Let's Encrypt; на хосте подставлен реальный адрес
+	email admin@example.com
+}
+
+# API длинных записей: задачи /v1/jobs, /admin/*, /docs
+voice.clawtech.ru:8443 {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8082
+}
+
+# Синхронная диаризация для LiteLLM
+voice.clawtech.ru:8444 {
+	reverse_proxy 127.0.0.1:8081
+}
+
+# ASR для LiteLLM
+voice.clawtech.ru:8445 {
+	reverse_proxy 127.0.0.1:8080
+}

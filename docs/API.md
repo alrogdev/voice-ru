@@ -3,7 +3,7 @@
 Авторизация: заголовок `Authorization: Bearer <ключ>` или `X-ASR-Key: <ключ>`.
 Если `GIGAAM_API_KEY` пуст, проверка выключена.
 
-## ASR (порт 8080) — `asr/gigaam_server.py`
+## ASR (внутри 8080, наружу `https://voice.clawtech.ru:8445`) — `asr/gigaam_server.py`
 
 ### `GET /health`
 Счётчики и версия модели. Ключ не проверяет.
@@ -29,11 +29,11 @@ multipart: `file`, `model` (игнорируется), `language` (эхо в о�
 
 ## Диаризация — `diar/gigaam_diar.py`, две роли
 
-Один код, два процесса: `DIAR_ROLE=sync` (порт 8081, только `/v1/audio/transcriptions`)
-и `DIAR_ROLE=api` (порт 8082, только `/v1/jobs*`). Запрос не своей роли — `404`.
+Один код, два процесса: `DIAR_ROLE=sync` (8081 → https :8444, только `/v1/audio/transcriptions`)
+и `DIAR_ROLE=api` (8082 → https :8443, только `/v1/jobs*`). Запрос не своей роли — `404`.
 `GET /health` есть у обоих и показывает `role`, `sync_enabled`, `api_enabled`.
 
-### Синхронная роль (порт 8081, доступ — только шлюзу)
+### Синхронная роль (:8444, доступ — только шлюзу)
 
 ### `POST /v1/audio/transcriptions`
 multipart: `file`, `response_format`, `speakers` (int, необязательно),
@@ -50,7 +50,7 @@ multipart: `file`, `response_format`, `speakers` (int, необязательн�
 Ограничения: длительность ≤ `DIAR_MAX_SYNC_SEC` (20 мин), иначе `413` с подсказкой
 использовать `/v1/jobs`; размер ≤ `DIAR_MAX_UPLOAD_MB` (600 МБ).
 
-### Асинхронная роль (порт 8082, внешний доступ по токену и ACL)
+### Асинхронная роль (:8443, внешний доступ по токену и ACL)
 
 ### `POST /v1/jobs`
 multipart: `file`, `speakers`, `threshold`.
@@ -78,22 +78,22 @@ multipart: `file`, `speakers`, `threshold`.
 ## Примеры
 
 ```bash
-# короткий файл, спикеров не знаем
-curl -s -X POST http://host:8081/v1/audio/transcriptions \
+# короткий файл, спикеров не знаем (синхронная роль, только шлюзу)
+curl -s -X POST https://voice.clawtech.ru:8444/v1/audio/transcriptions \
   -H "Authorization: Bearer $KEY" -F file=@call.mp3 -F response_format=json
 
 # короткий файл, известно, что трое
-curl -s -X POST http://host:8081/v1/audio/transcriptions \
+curl -s -X POST https://voice.clawtech.ru:8444/v1/audio/transcriptions \
   -H "Authorization: Bearer $KEY" -F file=@call.mp3 -F speakers=3 -F response_format=verbose_json
 
 # четырёхчасовая встреча
 ID=$(curl -s -X POST http://host:8081/v1/jobs -H "Authorization: Bearer $KEY" \
         -F file=@meeting.m4a | jq -r .job_id)
 while :; do
-  S=$(curl -s http://host:8081/v1/jobs/$ID | jq -r .status)
+  S=$(curl -s https://voice.clawtech.ru:8443/v1/jobs/$ID | jq -r .status)
   [ "$S" = done ] && break; [ "$S" = failed ] && break; sleep 30
 done
-curl -s http://host:8081/v1/jobs/$ID/result.srt > meeting.srt
+curl -s https://voice.clawtech.ru:8443/v1/jobs/$ID/result.srt > meeting.srt
 ```
 
 ## Коды ошибок

@@ -34,21 +34,27 @@ install -m 644 deploy/gigaam.service deploy/gigaam-diar.service /etc/systemd/sys
 systemctl daemon-reload
 systemctl enable --now gigaam gigaam-diar
 systemctl show gigaam-diar -p MemoryMax -p CPUQuota   # 3.0G / 500%
-curl -s localhost:8080/health && curl -s localhost:8081/health
+curl -s 127.0.0.1:8080/health && curl -s 127.0.0.1:8081/health
+curl -s https://voice.clawtech.ru:8443/health   # через TLS-терминатор
 ```
 
 ### Сеть и ufw
 
-Порты: `8080` — ASR, `8081` — диаризация для шлюза, `8082` — публичный API
-длинных записей. Все слушают `0.0.0.0`; доступ закрывается ufw и токеном.
+Процессы слушают **только `127.0.0.1`**: `8080` — ASR, `8081` — диаризация для
+шлюза, `8082` — API длинных записей. Наружу открыт Caddy с сертификатом
+Let's Encrypt (см. `docs/TLS.md`): `8445` → ASR, `8444` → sync, `8443` → api.
 
 ```bash
-# шлюз: транскрипция и синхронная диаризация — только ему
-ufw allow from <gateway-ip> to any port 8080 proto tcp
-ufw allow from <gateway-ip> to any port 8081 proto tcp
-# публичный API длинных записей: подсеть потребителя + адреса доверенных хостов
-ufw allow from 203.0.113.0/24 to any port 8082 proto tcp
-ufw allow from <trusted-host-ip> to any port 8082 proto tcp
+apt-get install -y caddy
+cp deploy/Caddyfile /etc/caddy/Caddyfile && systemctl restart caddy   # выпустит сертификат
+
+ufw allow 80/tcp                # только ACME http-01
+# шлюз: транскрипция и синхронная диаризация
+ufw allow from <gateway-ip> to any port 8445 proto tcp
+ufw allow from <gateway-ip> to any port 8444 proto tcp
+# API длинных записей: подсети потребителей + доверенные хосты
+ufw allow from 203.0.113.0/24 to any port 8443 proto tcp
+ufw allow from <trusted-host-ip> to any port 8443 proto tcp
 ```
 
 Экземпляры поднимаются двумя юнитами с разными ролями:

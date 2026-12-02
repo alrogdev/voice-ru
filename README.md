@@ -7,9 +7,13 @@
 
 | Сервис | Порт | Что делает | Кто ходит |
 |---|---|---|---|
-| `asr/gigaam_server.py` | 8080 | OpenAI-совместимая транскрипция: `POST /v1/audio/transcriptions` | только LiteLLM |
-| `diar/gigaam_diar.py`, `DIAR_ROLE=sync` | 8081 | то же плюс спикеры, короткие файлы (≤ 20 мин) | только LiteLLM |
-| `diar/gigaam_diar.py`, `DIAR_ROLE=api` | 8082 | асинхронные задачи `/v1/jobs` (до 6 ч) | внешние потребители по токену и ACL |
+| `asr/gigaam_server.py` | 8080 → **8445** | OpenAI-совместимая транскрипция: `POST /v1/audio/transcriptions` | только LiteLLM |
+| `diar/gigaam_diar.py`, `DIAR_ROLE=sync` | 8081 → **8444** | то же плюс спикеры, короткие файлы (≤ 20 мин) | только LiteLLM |
+| `diar/gigaam_diar.py`, `DIAR_ROLE=api` | 8082 → **8443** | асинхронные задачи `/v1/jobs` (до 6 ч) | внешние потребители по токену и ACL |
+
+Снаружи открыты только TLS-порты `8443`/`8444`/`8445` (`https://voice.clawtech.ru:…`,
+сертификат Let's Encrypt, терминатор — Caddy). Сами процессы слушают `127.0.0.1`,
+порт `80` открыт только для обновления сертификата. Подробности — `docs/TLS.md`.
 
 Один и тот же код (`diar/gigaam_diar.py`) поднимается двумя экземплярами: роль
 `sync` не отдаёт `/v1/jobs`, роль `api` не отдаёт транскрипцию. Так границы
@@ -21,7 +25,7 @@
 pip install -r diar/requirements.txt
 ./deploy/models/download.sh ./models
 export GIGAAM_API_KEY=change-me
-uvicorn diar.gigaam_diar:app --host 0.0.0.0 --port 8081
+uvicorn diar.gigaam_diar:app --host 127.0.0.1 --port 8081
 ```
 
 ```bash

@@ -33,7 +33,7 @@ model_list:
   - model_name: voice-ru
     litellm_params:
       model: openai/gigaam-v3-e2e-ctc
-      api_base: http://<voice-host>:8080/v1
+      api_base: https://voice.clawtech.ru:8445/v1
       api_key: os.environ/VOICE_ASR_KEY
     model_info:
       mode: audio_transcription
@@ -43,7 +43,7 @@ model_list:
   - model_name: voice-ru-diarize
     litellm_params:
       model: openai/gigaam-v3-e2e-ctc
-      api_base: http://<voice-host>:8081/v1
+      api_base: https://voice.clawtech.ru:8444/v1
       api_key: os.environ/VOICE_ASR_KEY
     model_info:
       mode: audio_transcription
