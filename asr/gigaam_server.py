@@ -15,10 +15,12 @@
 """
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 import os
 import shutil
+import secrets
 import subprocess
 import tempfile
 import threading
@@ -28,18 +30,26 @@ from pathlib import Path
 import numpy as np
 import onnx_asr
 import soundfile as sf
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 
 MODEL = os.environ.get("GIGAAM_MODEL", "gigaam-v3-e2e-ctc")
 QUANT = os.environ.get("GIGAAM_QUANTIZATION", "int8")
 API_KEY = os.environ.get("GIGAAM_API_KEY", "")          # пусто = без проверки (только для локалхоста)
 MAX_BYTES = int(os.environ.get("GIGAAM_MAX_BYTES", str(200 * 1024 * 1024)))
+MAX_SECONDS = float(os.environ.get("GIGAAM_MAX_SECONDS", "1800"))   # длиннее — 413, не декодируем
+FFMPEG_TIMEOUT = float(os.environ.get("GIGAAM_FFMPEG_TIMEOUT", "120"))
+REQUIRE_KEY = os.environ.get("GIGAAM_REQUIRE_KEY", "").strip().lower() in {"1", "true", "yes"}
+
+if REQUIRE_KEY and not API_KEY:
+    raise RuntimeError("GIGAAM_REQUIRE_KEY=1, но GIGAAM_API_KEY пуст — сервис не поднимаем")
 VAD_OVER_S = float(os.environ.get("GIGAAM_VAD_OVER_S", "25"))   # с этой длительности включаем VAD сами
 TARGET_SR = 16000
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("gigaam")
+if not API_KEY:
+    log.warning("GIGAAM_API_KEY пуст: проверка ключа выключена, эндпоинт открыт")
 
 app = FastAPI(title="GigaAM v3 ASR", version="1.1")
 _lock = threading.Lock()                                # модель одна: считаем по одному запросу
@@ -78,7 +88,7 @@ def _decode_ffmpeg(raw: bytes, first_error: Exception) -> tuple[np.ndarray, floa
         proc = subprocess.run(
             ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
              "-ac", "1", "-ar", str(TARGET_SR), "-f", "wav", str(dst)],
-            capture_output=True, text=True)
+            capture_output=True, text=True, timeout=FFMPEG_TIMEOUT)
         if proc.returncode != 0 or not dst.exists():
             raise RuntimeError(f"{first_error}; ffmpeg: {proc.stderr.strip()[:200]}") from first_error
         return sf.read(str(dst), dtype="float32", always_2d=True)
@@ -133,7 +143,7 @@ def _words(tokens: list[str] | None, times: list[float] | None, offset: float = 
 
 
 def _check(key: str | None, authorization: str | None = None) -> None:
-    """Ключ либо в X-ASR-Key (прямой доступ), либо в Authorization: Bearer (путь через шлюз)."""
+    """Ключ либо в X-ASR-Key (прямой доступ), либо в заголовке с Bearer (через шлюз)."""
     if not API_KEY:
         return
     token = key
@@ -141,7 +151,7 @@ def _check(key: str | None, authorization: str | None = None) -> None:
         scheme, _, value = authorization.partition(" ")
         if scheme.lower() == "bearer":
             token = value.strip()
-    if token != API_KEY:
+    if not token or not secrets.compare_digest(token, API_KEY):
         raise HTTPException(status_code=401, detail="неверный ключ")
 
 
@@ -153,8 +163,13 @@ def _recognize(raw: bytes, vad: bool, timestamps: bool) -> dict:
         raise HTTPException(status_code=413, detail=f"файл больше {MAX_BYTES} байт")
     try:
         mono, duration = _decode(raw)
-    except Exception as exc:                             # noqa: BLE001
-        raise HTTPException(status_code=415, detail=f"не удалось декодировать аудио: {exc}") from exc
+    except Exception:                                    # noqa: BLE001
+        log.exception("не удалось декодировать аудио (%d байт)", len(raw))
+        raise HTTPException(status_code=415,
+                            detail="не удалось декодировать аудио: формат не поддерживается") from None
+    if duration > MAX_SECONDS:                           # защита от «часов в 200 МБ»
+        raise HTTPException(status_code=413,
+                            detail=f"аудио {duration/60:.0f} мин длиннее лимита {MAX_SECONDS/60:.0f} мин")
 
     if not vad and duration > VAD_OVER_S:
         vad = True                                       # длинное аудио без VAD не пройдёт одним инференсом
@@ -197,11 +212,11 @@ def _recognize(raw: bytes, vad: bool, timestamps: bool) -> dict:
     _stats["requests"] = int(_stats["requests"]) + 1
     _stats["audio_s"] = float(_stats["audio_s"]) + duration
     _stats["elapsed_s"] = float(_stats["elapsed_s"]) + elapsed
-    _stats["rtfx"] = round(duration / elapsed, 2) if elapsed else None
-    log.info("распознано %.1f с за %.2f с (RTFx %.2f)%s", duration, elapsed, _stats["rtfx"] or 0,
+    rtfx = round(duration / elapsed, 2) if elapsed else None
+    _stats["rtfx"] = rtfx
+    log.info("распознано %.1f с за %.2f с (RTFx %.2f)%s", duration, elapsed, rtfx or 0,
              ", VAD" if vad else "")
-    payload.update({"duration_s": round(duration, 2), "elapsed_s": round(elapsed, 2),
-                    "rtfx": _stats["rtfx"]})
+    payload.update({"duration_s": round(duration, 2), "elapsed_s": round(elapsed, 2), "rtfx": rtfx})
     return payload
 
 
@@ -218,20 +233,35 @@ def health():
     }
 
 
+async def _read_limited(request: Request, file: UploadFile) -> bytes:
+    """Не тянем тело целиком, если размер известен и уже превышает лимит."""
+    length = (request.headers.get("content-length") or "").strip()
+    if length.isdigit() and int(length) > MAX_BYTES + 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"файл больше {MAX_BYTES} байт")
+    raw = await file.read()
+    if len(raw) > MAX_BYTES:
+        raise HTTPException(status_code=413, detail=f"файл больше {MAX_BYTES} байт")
+    return raw
+
+
 @app.post("/transcribe")
 async def transcribe(
+    request: Request,
     file: UploadFile = File(...),
     timestamps: bool = Form(False),
     vad: bool = Form(False),
     x_asr_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
 ):
     """Родной маршрут: те же возможности, что были, плюс приём ключа как Bearer."""
-    _check(x_asr_key)
-    return JSONResponse(_recognize(await file.read(), vad=vad, timestamps=timestamps))
+    _check(x_asr_key, authorization)
+    raw = await _read_limited(request, file)
+    return JSONResponse(await asyncio.to_thread(_recognize, raw, vad, timestamps))
 
 
 @app.post("/v1/audio/transcriptions")
 async def openai_transcriptions(
+    request: Request,
     file: UploadFile = File(...),
     model_name: str = Form("", alias="model"),
     language: str = Form(""),                            # принимаем и игнорируем: язык у модели один
@@ -242,7 +272,11 @@ async def openai_transcriptions(
 ):
     """OpenAI-совместимый маршрут — им ходит LiteLLM. Отдаём {"text": ...} (json/verbose_json)."""
     _check(x_asr_key, authorization)
-    result = _recognize(await file.read(), vad=False, timestamps=(response_format == "verbose_json"))
+    if response_format not in ("json", "text", "verbose_json"):
+        raise HTTPException(status_code=400,
+                            detail="response_format: json | text | verbose_json")
+    raw = await _read_limited(request, file)
+    result = await asyncio.to_thread(_recognize, raw, False, response_format == "verbose_json")
     if response_format == "text":
         from fastapi.responses import PlainTextResponse
         return PlainTextResponse(result["text"])

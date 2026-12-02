@@ -16,9 +16,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import math
 import os
+import re
 import secrets
 import time
+from urllib.parse import quote
 
 import httpx
 from fastapi import FastAPI, Form, Request
@@ -145,9 +148,22 @@ async def _force_https(request: Request, call_next):
         return RedirectResponse(url, status_code=308)
     return await call_next(request)
 
+
+@app.middleware("http")
+async def _security_headers(request: Request, call_next):
+    """Никакого кэша (в HTML лежат csrf и свежий токен) и никакого фрейминга."""
+    response = await call_next(request)
+    response.headers.setdefault("Cache-Control", "no-store")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'")
+    return response
+
 CSS = """
 :root { --bg:#0f1216; --panel:#161b22; --panel2:#12171d; --border:#2a313c; --border2:#20252c;
-        --fg:#e6edf3; --muted:#8b949e; --accent:#4493f8; --ok:#3fb950; --err:#f85149; }
+        --fg:#e6edf3; --muted:#8b949e; --accent:#4493f8; --ok:#3fb950; --err:#f85149;
+        color-scheme:dark; }
 * { box-sizing:border-box; }
 body { margin:0; padding:28px 24px 48px; background:var(--bg); color:var(--fg);
        font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
@@ -167,11 +183,11 @@ label { display:block; font-size:12px; color:var(--muted); margin-bottom:6px; fo
 input, button, select { font:inherit; color:var(--fg); background:#0d1117; border:1px solid var(--border);
                         border-radius:8px; padding:8px 11px; min-width:0; }
 input { width:100%; }
-input:focus, select:focus { outline:2px solid rgba(68,147,248,.35); border-color:var(--accent); }
+input:focus, select:focus { outline:2px solid var(--accent); border-color:var(--accent); }
 button { background:#21262d; cursor:pointer; white-space:nowrap; }
 button:hover { border-color:#3d4756; }
-button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:500; }
-button.primary:hover { background:#2f7fe0; border-color:#2f7fe0; }
+button.primary { background:#1f6feb; border-color:#1f6feb; color:#fff; font-weight:500; }
+button.primary:hover { background:#1a63d4; border-color:#1a63d4; }
 button.danger { color:var(--err); background:transparent; padding:5px 10px; font-size:13px;
                 border-color:transparent; }
 button.danger:hover { background:#3d1418; border-color:#5a1f1f; }
@@ -185,14 +201,15 @@ button.danger:hover { background:#3d1418; border-color:#5a1f1f; }
 .topbar { display:flex; justify-content:space-between; align-items:center; gap:16px;
           flex-wrap:wrap; margin-bottom:20px; }
 .topbar nav { display:flex; align-items:center; gap:10px; }
-.tablewrap { overflow-x:auto; border:1px solid var(--border); border-radius:10px; background:var(--panel2); }
+.tablewrap { overflow:auto; max-height:70vh; border:1px solid var(--border); border-radius:10px;
+             background:var(--panel2); scrollbar-width:thin; scrollbar-color:var(--border) transparent; }
 table { width:100%; border-collapse:separate; border-spacing:0; font-size:13.5px; }
 thead th { position:sticky; top:0; z-index:1; background:#1b2129; color:var(--muted);
            font-size:11.5px; font-weight:600; text-transform:uppercase; letter-spacing:.06em;
            text-align:center; padding:11px 12px; border-bottom:1px solid var(--border);
            white-space:nowrap; }
 thead th .sub { display:block; margin-top:2px; font-size:10px; font-weight:400;
-                text-transform:none; letter-spacing:0; opacity:.75; }
+                text-transform:none; letter-spacing:0; color:#a8b1bb; }
 tbody td { text-align:center; vertical-align:middle; padding:11px 12px;
            border-bottom:1px solid var(--border2); white-space:nowrap; }
 tbody tr:last-child td { border-bottom:0; }
@@ -202,13 +219,12 @@ td.num { font-variant-numeric:tabular-nums; }
 td.c-name { white-space:normal; overflow-wrap:break-word; min-width:140px; max-width:220px; }
 td.c-owner { white-space:normal; overflow-wrap:break-word; min-width:150px; max-width:280px; }
 .owner-sm { display:none; }
-@media (max-width:900px) {
-  th.c-created, td.c-created { display:none; }
-}
-@media (max-width:860px) {
-  th.c-owner, td.c-owner { display:none; }
+@media (max-width:1120px) {
+  th.c-created, td.c-created, th.c-owner, td.c-owner { display:none; }
   .owner-sm { display:block; font-size:11.5px; color:var(--muted); margin-top:3px;
               overflow-wrap:break-word; font-weight:400; }
+  .tablewrap table { font-size:13px; }
+  .tablewrap th, .tablewrap td { padding:10px 9px; }
 }
 td .pill { display:inline-block; }
 td.empty { padding:22px; color:var(--muted); }
@@ -225,7 +241,6 @@ td.empty { padding:22px; color:var(--muted); }
 .bar { height:7px; background:#0d1117; border-radius:4px; overflow:hidden; min-width:100px; }
 .bar > i { display:block; height:7px; background:var(--accent); border-radius:4px; }
 .bar-cell { width:150px; }
-.totals { margin:12px 2px 0; font-size:13px; color:var(--muted); }
 .login-wrap { min-height:calc(100vh - 76px); display:flex; align-items:center; justify-content:center; }
 .login-box { width:100%; max-width:380px; }
 .login-box .panel { padding:22px 24px; }
@@ -262,8 +277,14 @@ def _verify(password: str) -> bool:
         except Exception:                              # noqa: BLE001 — битый хеш = отказ
             return False
     if ADMIN_PASSWORD:
-        return hmac.compare_digest(password, ADMIN_PASSWORD)
+        return hmac.compare_digest(password.encode(), ADMIN_PASSWORD.encode())
     return False
+
+
+def _csrf_ok(request: Request, value: str) -> bool:
+    """Сравнение байтами: hmac.compare_digest для str падает на не-ASCII."""
+    expected = request.session.get("csrf", "")
+    return bool(value) and hmac.compare_digest(value.encode(), expected.encode())
 
 
 def _page(body: str, title: str = "voice-ru · админка") -> HTMLResponse:
@@ -284,10 +305,10 @@ def _login_page(err: str = "") -> HTMLResponse:
         <div class=panel>
           {banner}
           <form method=post action=/login>
-            <div class=field><label>Логин</label>
-              <input name=username autocomplete=username value="admin"></div>
-            <div class=field><label>Пароль</label>
-              <input type=password name=password autocomplete=current-password autofocus></div>
+            <div class=field><label for=l-user>Логин</label>
+              <input id=l-user name=username autocomplete=username value="{html.escape(ADMIN_USER)}"></div>
+            <div class=field><label for=l-pass>Пароль</label>
+              <input id=l-pass type=password name=password autocomplete=current-password autofocus></div>
             <button class=primary type=submit>Войти</button>
           </form>
         </div>
@@ -296,6 +317,11 @@ def _login_page(err: str = "") -> HTMLResponse:
 
 def _need_auth(request: Request) -> RedirectResponse | None:
     return None if request.session.get("u") else RedirectResponse("/login", status_code=303)
+
+
+def _redirect_error(message) -> RedirectResponse:
+    """Текст ошибки — в query через URL-кодирование; HTML-экранирование делает шаблон."""
+    return RedirectResponse(f"/?err={quote(str(message), safe='')}", status_code=303)
 
 
 async def _api(method: str, path: str, **kwargs) -> tuple[int, dict | list | None]:
@@ -311,27 +337,53 @@ async def _api(method: str, path: str, **kwargs) -> tuple[int, dict | list | Non
         return res.status_code, None
 
 
-def _fmt_date(ts: float | None) -> str:
-    if not ts:
-        return "—"
-    return time.strftime("%d.%m.%y %H:%M", time.gmtime(ts + 3 * 3600))
-
-
-def _fmt_day(value: str) -> str:
-    """2026-12-02 → 02.12.2026: сервис отдаёт сутки в ISO."""
+def _fmt_date(ts) -> str:
     try:
-        year, month, day = value.split("-")
-        return f"{day}.{month}.{year}"
+        value = float(ts or 0)
+    except (TypeError, ValueError):
+        return "—"
+    if not value:
+        return "—"
+    return time.strftime("%d.%m.%y %H:%M", time.gmtime(value + 3 * 3600))
+
+
+def _fmt_day(value) -> str:
+    """2026-12-02 → 02.12.2026: сервис отдаёт сутки в ISO."""
+    text = str(value or "")
+    try:
+        year, month, day = text.split("-")
+        text = f"{day}.{month}.{year}"
     except ValueError:
-        return value
+        pass
+    return html.escape(text)
 
 
 SOFT_BREAK = "<wbr>"
 
 
-def _soft_email(value: str) -> str:
+def _soft_email(value) -> str:
     """Экранирует и разрешает перенос после @: длинный адрес не рвётся посередине слова."""
-    return html.escape(value).replace("@", "@" + SOFT_BREAK)
+    return html.escape(str(value or "—")).replace("@", "@" + SOFT_BREAK)
+
+
+def _float(value) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if math.isfinite(number) else 0.0
+
+
+def _num(value, digits: int = 2) -> str:
+    """Число из API без NaN/inf и без хвоста 0.30000000000000004."""
+    number = _float(value)
+    text = f"{number:.{digits}f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _limit(value) -> str:
+    """NULL — без лимита, 0 — блокировка ключа; показывать 0 как ∞ нельзя."""
+    return "∞" if value is None else _num(value)
 
 
 @app.get("/health")
@@ -355,8 +407,9 @@ def login_form(request: Request):
 
 @app.post("/login")
 def login(request: Request, username: str = Form(""), password: str = Form("")):
-    if hmac.compare_digest(username.strip(), ADMIN_USER) and _verify(password):
-        request.session["u"] = username.strip()
+    user = username.strip()
+    if hmac.compare_digest(user.encode(), ADMIN_USER.encode()) and _verify(password):
+        request.session["u"] = user
         request.session["csrf"] = secrets.token_hex(16)
         return RedirectResponse("/", status_code=303)
     return _login_page("Неверный логин или пароль")
@@ -369,62 +422,79 @@ def logout(request: Request):
 
 
 @app.get("/", response_class=HTMLResponse)
-async def dashboard(request: Request, days: int = 14, err: str = "", ok: str = ""):
+async def dashboard(request: Request, days: int = 14, err: str = ""):
     if redir := _need_auth(request):
         return redir
     csrf = request.session.setdefault("csrf", secrets.token_hex(16))
     days = max(1, min(days, 90))
     try:
-        _, keys = await _api("GET", "/admin/keys")
-        _, stats = await _api("GET", f"/admin/stats?days={days}")
+        keys_status, keys = await _api("GET", "/admin/keys")
+        stats_status, stats = await _api("GET", f"/admin/stats?days={days}")
     except Exception as exc:                           # noqa: BLE001
         return _page(f"<div class='banner'>Сервис недоступен: {html.escape(str(exc))}</div>")
 
-    keys = keys if isinstance(keys, list) else []
-    stats = stats if isinstance(stats, dict) else {}
+    problems = []
+    if keys_status != 200 or not isinstance(keys, list):
+        problems.append(f"ключи: HTTP {keys_status}")
+        keys = []
+    if stats_status != 200 or not isinstance(stats, dict):
+        problems.append(f"статистика: HTTP {stats_status}")
+        stats = {}
+
     rows = ""
     for k in keys:
+        key_id = html.escape(str(k.get("id") or ""), quote=True)
         revoke = ""
-        if k.get("active"):
-            revoke = (f"<form method=post action='/keys/{k['id']}/revoke' style='margin:0'>"
+        if k.get("active") and key_id:
+            revoke = (f"<form method=post action='/keys/{key_id}/revoke' style='margin:0'>"
                       f"<input type=hidden name=csrf value='{csrf}'>"
                       f"<button class=danger>Отозвать</button></form>")
+        name = html.escape(str(k.get("name") or "—"))
         state = ("<span class='pill on'>активен</span>" if k.get("active")
                  else "<span class='pill off'>отозван</span>")
-        rows += (f"<tr><td class=c-name>{html.escape(k['name'])}"
-                 f"<span class=owner-sm>{_soft_email(k.get('owner') or '—')}</span></td>"
-                 f"<td class='c-owner muted'>{_soft_email(k.get('owner') or '—')}</td>"
-                 f"<td class=num>{k.get('jobs_24h', 0)}</td>"
-                 f"<td class=num>{k.get('hours_24h', 0)}</td>"
-                 f"<td class=num>{k.get('max_jobs_per_day') or '∞'}</td>"
-                 f"<td class=num>{k.get('max_hours_per_day') or '∞'}</td>"
+        rows += (f"<tr><td class=c-name>{name}"
+                 f"<span class=owner-sm>{_soft_email(k.get('owner'))}</span></td>"
+                 f"<td class='c-owner muted'>{_soft_email(k.get('owner'))}</td>"
+                 f"<td class=num>{_num(k.get('jobs_24h'), 0)}</td>"
+                 f"<td class=num>{_num(k.get('hours_24h'))}</td>"
+                 f"<td class=num>{_limit(k.get('max_jobs_per_day'))}</td>"
+                 f"<td class=num>{_limit(k.get('max_hours_per_day'))}</td>"
                  f"<td class='c-created muted'>{_fmt_date(k.get('created'))}</td>"
                  f"<td>{state}</td><td>{revoke}</td></tr>")
     if not rows:
         rows = "<tr><td colspan=9 class=empty>Ключей пока нет</td></tr>"
     active_n = sum(1 for k in keys if k.get("active"))
 
-    day_list = stats.get("days", [])
-    max_req = max((d.get("requests", 0) for d in day_list), default=0) or 1
+    day_raw = stats.get("days")
+    day_list = [d for d in day_raw if isinstance(d, dict)] if isinstance(day_raw, list) else []
+    max_req = max((_float(d.get("requests")) for d in day_list), default=0.0) or 1.0
     days_rows = "".join(
-        f"<tr><td>{_fmt_day(d.get('date', ''))}</td>"
-        f"<td class=num>{d.get('requests', 0)}</td>"
-        f"<td class=num>{d.get('errors', 0)}</td>"
-        f"<td class=num>{d.get('jobs', 0)}</td>"
-        f"<td class=num>{d.get('audio_h', 0)}</td>"
+        f"<tr><td>{_fmt_day(d.get('date'))}</td>"
+        f"<td class=num>{_num(d.get('requests'), 0)}</td>"
+        f"<td class=num>{_num(d.get('errors'), 0)}</td>"
+        f"<td class=num>{_num(d.get('jobs'), 0)}</td>"
+        f"<td class=num>{_num(d.get('audio_h'))}</td>"
         f"<td class=bar-cell><div class=bar><i style='width:"
-        f"{round(100 * d.get('requests', 0) / max_req)}%'></i></div></td></tr>"
+        f"{round(100 * _float(d.get('requests')) / max_req)}%'></i></div></td></tr>"
         for d in day_list
     ) or "<tr><td colspan=6 class=empty>За период запросов не было</td></tr>"
 
+    by_key_raw = stats.get("by_key")
+    by_key = [k for k in by_key_raw if isinstance(k, dict)] if isinstance(by_key_raw, list) else []
     key_rows = "".join(
-        f"<tr><td>{html.escape(k['name'])}</td><td class=num>{k['requests']}</td>"
-        f"<td class=num>{k['jobs']}</td><td class=num>{k['audio_h']}</td></tr>"
-        for k in stats.get("by_key", [])
+        f"<tr><td class=c-name>{html.escape(str(k.get('name') or '—'))}</td>"
+        f"<td class=num>{_num(k.get('requests'), 0)}</td>"
+        f"<td class=num>{_num(k.get('jobs'), 0)}</td>"
+        f"<td class=num>{_num(k.get('audio_h'))}</td></tr>"
+        for k in by_key
     ) or "<tr><td colspan=4 class=empty>—</td></tr>"
-    totals = stats.get("totals", {})
-    total_errors = totals.get("errors", sum(d.get("errors", 0) for d in day_list))
-    banner = f"<div class='banner'>{html.escape(err)}</div>" if err else ""
+    totals_raw = stats.get("totals")
+    totals = totals_raw if isinstance(totals_raw, dict) else {}
+    total_errors = int(_float(totals.get("errors", sum(_float(d.get("errors")) for d in day_list))))
+    notes = [html.escape(err)] if err else []
+    if problems:
+        notes.append("ответ сервиса неполный: " + html.escape(", ".join(problems)))
+    banner = f"<div class='banner'>{'<br>'.join(notes)}</div>" if notes else ""
 
     return _page(f"""
       <div class=topbar><h1>Ключи и статистика</h1>
@@ -436,10 +506,10 @@ async def dashboard(request: Request, days: int = 14, err: str = "", ok: str = "
         <form method=post action=/keys>
           <input type=hidden name=csrf value='{csrf}'>
           <div class=formgrid>
-            <div><label>Приложение</label><input name=name required placeholder=app-razgon></div>
-            <div><label>Владелец</label><input name=owner placeholder=owner@example.com></div>
-            <div><label>Задач в сутки</label><input name=max_jobs_per_day type=number min=1 placeholder='∞'></div>
-            <div><label>Часов аудио в сутки</label><input name=max_hours_per_day type=number min=0.5 step=0.5 placeholder='∞'></div>
+            <div><label for=f-name>Приложение</label><input id=f-name name=name required placeholder=app-razgon></div>
+            <div><label for=f-owner>Владелец</label><input id=f-owner name=owner placeholder=owner@example.com></div>
+            <div><label for=f-jobs>Задач в сутки</label><input id=f-jobs name=max_jobs_per_day type=number min=1 step=1 placeholder='∞'></div>
+            <div><label for=f-hours>Часов аудио в сутки</label><input id=f-hours name=max_hours_per_day type=number min=0.5 step=0.5 placeholder='∞'></div>
             <div class=submit><button class=primary>Выдать</button></div>
           </div>
         </form>
@@ -447,12 +517,12 @@ async def dashboard(request: Request, days: int = 14, err: str = "", ok: str = "
       <div class=panel>
         <div class=panel-head><h2>Ключи</h2>
           <span class=muted>{len(keys)} всего · активно {active_n}</span></div>
-        <div class=tablewrap>
+        <div class=tablewrap tabindex=0 role=region aria-label='Таблица ключей'>
           <table><thead><tr><th>Приложение</th><th class=c-owner>Владелец</th>
           <th>Задач<span class=sub>за 24 ч</span></th><th>Часов<span class=sub>за 24 ч</span></th>
           <th>Лимит задач<span class=sub>в сутки</span></th>
           <th>Лимит часов<span class=sub>в сутки</span></th>
-          <th class=c-created>Создан</th><th>Статус</th><th></th></tr></thead>
+          <th class=c-created>Создан</th><th>Статус</th><th aria-label=Действия></th></tr></thead>
           <tbody>{rows}</tbody></table>
         </div>
       </div>
@@ -460,24 +530,24 @@ async def dashboard(request: Request, days: int = 14, err: str = "", ok: str = "
         <div class=panel-head><h2>Запросы по суткам</h2>
           <form method=get action=/ style='margin:0'>
             <select name=days onchange="this.form.submit()" aria-label=Период>
-              {''.join(f"<option value={d} {'selected' if d == days else ''}>{d} дней</option>" for d in (7, 14, 30, 90))}
+              {''.join(f"<option value={d} {'selected' if d == days else ''}>{d} дней</option>" for d in sorted({7, 14, 30, 90, days}))}
             </select>
           </form>
         </div>
         <div class=stats>
-          <div class=stat><span>Запросы</span><b>{totals.get('requests', 0)}</b></div>
+          <div class=stat><span>Запросы</span><b>{_num(totals.get('requests'), 0)}</b></div>
           <div class=stat><span>Ошибки</span><b>{total_errors}</b></div>
-          <div class=stat><span>Задачи</span><b>{totals.get('jobs', 0)}</b></div>
-          <div class=stat><span>Часы аудио</span><b>{totals.get('audio_h', 0)}</b></div>
+          <div class=stat><span>Задачи</span><b>{_num(totals.get('jobs'), 0)}</b></div>
+          <div class=stat><span>Часы аудио</span><b>{_num(totals.get('audio_h'))}</b></div>
         </div>
-        <div class=tablewrap>
+        <div class=tablewrap tabindex=0 role=region aria-label='Запросы по суткам'>
           <table><thead><tr><th>Дата</th><th>Запросы</th><th>Ошибки</th>
           <th>Задачи</th><th>Часы</th><th>Динамика</th></tr></thead><tbody>{days_rows}</tbody></table>
         </div>
       </div>
       <div class=panel>
         <div class=panel-head><h2>По ключам</h2></div>
-        <div class=tablewrap>
+        <div class=tablewrap tabindex=0 role=region aria-label='Статистика по ключам'>
           <table><thead><tr><th>Ключ</th><th>Запросы</th><th>Задачи</th>
           <th>Часы</th></tr></thead><tbody>{key_rows}</tbody></table>
         </div>
@@ -528,24 +598,45 @@ async def create_key(
 ):
     if redir := _need_auth(request):
         return redir
-    if not hmac.compare_digest(csrf, request.session.get("csrf", "")):
-        return RedirectResponse("/?err=CSRF", status_code=303)
+    if not _csrf_ok(request, csrf):
+        return _redirect_error("CSRF")
     payload: dict = {"name": name.strip(), "owner": owner.strip() or None}
-    if max_jobs_per_day.strip():
-        payload["max_jobs_per_day"] = int(max_jobs_per_day)
-    if max_hours_per_day.strip():
-        payload["max_hours_per_day"] = float(max_hours_per_day)
+    jobs_raw = max_jobs_per_day.strip()
+    hours_raw = max_hours_per_day.strip()
+    try:
+        if jobs_raw:
+            jobs = int(jobs_raw)
+            if jobs < 1:
+                raise ValueError
+            payload["max_jobs_per_day"] = jobs
+        if hours_raw:
+            hours = float(hours_raw.replace(",", "."))
+            if not math.isfinite(hours) or hours <= 0:
+                raise ValueError
+            payload["max_hours_per_day"] = hours
+    except ValueError:
+        return _redirect_error("лимит должен быть положительным числом")
     status, data = await _api("POST", "/admin/keys", json=payload)
     if status != 201 or not isinstance(data, dict):
-        detail = (data or {}).get("detail") if isinstance(data, dict) else None
-        return RedirectResponse(f"/?err={html.escape(str(detail or status))}", status_code=303)
+        detail = data.get("detail") if isinstance(data, dict) else None
+        return _redirect_error(detail or f"HTTP {status}")
+    token = data.get("token")
+    if not token:
+        return _page(f"""
+          <h1>Ключ создан, но токен не пришёл</h1>
+          <div class=panel>
+            <p>Сервис принял заявку, но не вернул токен. Ключ уже существует:
+            id <b>{html.escape(str(data.get('id') or '—'))}</b>. Отзовите его в списке
+            и выдайте новый — иначе в реестре останется ключ, которым никто не пользуется.</p>
+            <p><a href='/'>← вернуться к списку</a></p>
+          </div>""")
     return _page(f"""
       <h1>Ключ создан</h1>
       <div class=panel>
         <p>Скопируйте токен сейчас — второй раз он не покажется.</p>
-        <div class=token-box>{html.escape(data['token'])}</div>
-        <p class=muted>Приложение: {html.escape(str(data.get('name')))} · id {html.escape(str(data.get('id')))}</p>
-        <p><a href='/' style='color:var(--accent)'>← вернуться к списку</a></p>
+        <div class=token-box>{html.escape(token)}</div>
+        <p class=muted>Приложение: {html.escape(str(data.get('name') or '—'))} · id {html.escape(str(data.get('id') or '—'))}</p>
+        <p><a href='/'>← вернуться к списку</a></p>
       </div>""")
 
 
@@ -553,7 +644,10 @@ async def create_key(
 async def revoke_key(request: Request, key_id: str, csrf: str = Form("")):
     if redir := _need_auth(request):
         return redir
-    if not hmac.compare_digest(csrf, request.session.get("csrf", "")):
-        return RedirectResponse("/?err=CSRF", status_code=303)
-    status, _ = await _api("POST", f"/admin/keys/{key_id}/revoke")
-    return RedirectResponse("/" if status == 200 else "/?err=revoke", status_code=303)
+    if not _csrf_ok(request, csrf):
+        return _redirect_error("CSRF")
+    if not re.fullmatch(r"[0-9a-f]{6,32}", key_id):
+        return _redirect_error("неверный id ключа")
+    status, _ = await _api("POST", f"/admin/keys/{quote(key_id, safe='')}/revoke")
+    return RedirectResponse("/" if status == 200 else f"/?err={quote(f'отзыв: HTTP {status}', safe='')}",
+                            status_code=303)

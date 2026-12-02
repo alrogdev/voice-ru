@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -425,15 +426,17 @@ def _db() -> sqlite3.Connection:
     conn.execute("""CREATE TABLE IF NOT EXISTS jobs(
         id TEXT PRIMARY KEY, status TEXT, filename TEXT, speakers INTEGER, threshold REAL,
         created REAL, started REAL, finished REAL, duration REAL, speakers_detected INTEGER,
-        error TEXT, dir TEXT, key_id TEXT)""")
+        error TEXT, dir TEXT, key_id TEXT, retry_count INTEGER DEFAULT 0)""")
     conn.execute("""CREATE TABLE IF NOT EXISTS api_keys(
         id TEXT PRIMARY KEY, name TEXT NOT NULL, owner TEXT, token_hash TEXT NOT NULL UNIQUE,
         created REAL NOT NULL, revoked_at REAL, max_jobs_per_day INTEGER,
         max_hours_per_day REAL, note TEXT)""")
-    try:                                              # старые базы: колонки key_id ещё нет
-        conn.execute("ALTER TABLE jobs ADD COLUMN key_id TEXT")
-    except sqlite3.OperationalError:
-        pass
+    for ddl in ("ALTER TABLE jobs ADD COLUMN key_id TEXT",       # старые базы
+                "ALTER TABLE jobs ADD COLUMN retry_count INTEGER DEFAULT 0"):
+        try:
+            conn.execute(ddl)
+        except sqlite3.OperationalError:
+            pass
     conn.execute("""CREATE TABLE IF NOT EXISTS api_requests(
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, key_id TEXT, route TEXT,
         method TEXT, status INTEGER, duration_ms INTEGER, job_id TEXT)""")
@@ -452,8 +455,11 @@ def _worker() -> None:
                 continue
             job_dir = Path(row["dir"])
             src = job_dir / "source"
-            with _db() as conn:
-                conn.execute("UPDATE jobs SET status='running', started=? WHERE id=?", (time.time(), row["id"]))
+            with _db() as conn:                        # захват атомарный: второй воркер задачу не возьмёт
+                claimed = conn.execute("UPDATE jobs SET status='running', started=? WHERE id=? AND status='queued'",
+                                       (time.time(), row["id"])).rowcount
+            if not claimed:
+                continue
             log.info("задача %s: старт (%s)", row["id"], row["filename"])
             try:
                 result = process_file(src, row["speakers"], row["threshold"])
@@ -470,9 +476,15 @@ def _worker() -> None:
                 log.info("задача %s: готово, %.0f с аудио за %.0f с", row["id"], result["duration"], result["elapsed_s"])
             except Exception as exc:                  # noqa: BLE001
                 log.exception("задача %s упала", row["id"])
-                with _db() as conn:
-                    conn.execute("UPDATE jobs SET status='failed', finished=?, error=? WHERE id=?",
-                                 (time.time(), str(exc)[:500], row["id"]))
+                attempt = int(row["retry_count"] or 0) + 1
+                with _db() as conn:                    # не больше двух повторов, иначе задача зациклится
+                    if attempt > 2:
+                        conn.execute("UPDATE jobs SET status='failed', finished=?, error=?, retry_count=? WHERE id=?",
+                                     (time.time(), f"{str(exc)[:480]} (попыток: {attempt})", attempt, row["id"]))
+                    else:
+                        conn.execute("UPDATE jobs SET status='queued', started=NULL, retry_count=?, error=? WHERE id=?",
+                                     (attempt, str(exc)[:500], row["id"]))
+                        _job_wakeup.set()
             finally:
                 if src.exists():
                     src.unlink()
@@ -490,6 +502,16 @@ def _cleanup_once() -> None:
         for row in conn.execute("SELECT id, dir FROM jobs WHERE finished IS NOT NULL AND finished < ?", (cutoff,)):
             shutil.rmtree(row["dir"], ignore_errors=True)
             conn.execute("DELETE FROM jobs WHERE id=?", (row["id"],))
+        known = {r[0] for r in conn.execute("SELECT id FROM jobs")}
+    # каталоги без строки в jobs: обрыв выгрузки или ручной сбой — удаляем по возрасту
+    for path in JOBS_DIR.iterdir() if JOBS_DIR.exists() else []:
+        if path.is_dir() and path.name not in known:
+            try:
+                if time.time() - path.stat().st_mtime > KEEP_HOURS * 3600:
+                    shutil.rmtree(path, ignore_errors=True)
+                    log.info("удалён осиротевший каталог задачи %s", path.name)
+            except OSError:
+                pass
 
 
 def _cleanup_loop() -> None:
@@ -502,11 +524,11 @@ def _cleanup_loop() -> None:
 
 
 _job_wakeup = threading.Event()
-
-with _db() as _conn:                                  # задачи, прерванные рестартом, — обратно в очередь
-    _conn.execute("UPDATE jobs SET status='queued' WHERE status='running'")
+_quota_lock = threading.Lock()        # проверка квоты и вставка задачи — атомарно
 
 if API_ENABLED:                                       # очередь и чистка — только у экземпляра с /v1/jobs
+    with _db() as _conn:                              # задачи, прерванные рестартом, — обратно в очередь
+        _conn.execute("UPDATE jobs SET status='queued' WHERE status='running'")
     threading.Thread(target=_worker, name="diar-worker", daemon=True).start()
     threading.Thread(target=_cleanup_loop, name="cleanup", daemon=True).start()
 
@@ -543,13 +565,17 @@ async def _log_request(request, call_next):
     t0 = time.time()
     response = await call_next(request)
     route = getattr(request.scope.get("route"), "path", path)
-    try:
+
+    def _write() -> None:                             # диск не в цикле событий
         with _db() as conn:
             conn.execute(
                 "INSERT INTO api_requests(ts, key_id, route, method, status, duration_ms) VALUES(?,?,?,?,?,?)",
                 (time.time(), key_id, route, request.method, response.status_code,
                  int((time.time() - t0) * 1000)),
             )
+
+    try:
+        await asyncio.to_thread(_write)
     except Exception:                                  # noqa: BLE001 — журнал не должен ломать ответ
         log.exception("не записал статистику запроса")
     return response
@@ -634,6 +660,19 @@ def health() -> dict:
             "min_cluster_s": MIN_CLUSTER_SEC, "merge_cos": MERGE_COS, "max_speakers": MAX_SPEAKERS}
 
 
+def _parse_threshold(value: str | None) -> float:
+    """Порог кластеризации: 0.10..0.95, по умолчанию DEFAULT_THRESHOLD."""
+    if value in (None, ""):
+        return DEFAULT_THRESHOLD
+    try:
+        thr = float(str(value))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="threshold должен быть числом") from None
+    if not 0.10 <= thr <= 0.95:
+        raise HTTPException(status_code=400, detail="threshold вне диапазона 0.10..0.95")
+    return thr
+
+
 def _parse_speakers(speakers: str | None) -> int | None:
     if speakers in (None, "", "0"):
         return None
@@ -659,7 +698,7 @@ async def openai_transcriptions(
     """OpenAI-совместимый маршрут для коротких файлов. Через LiteLLM доходит только `text`."""
     ctx = _auth(x_asr_key, authorization)
     n_spk = _parse_speakers(speakers)
-    thr = float(threshold) if threshold else DEFAULT_THRESHOLD
+    thr = _parse_threshold(threshold)
     with tempfile.TemporaryDirectory(prefix="diar-sync-") as work:
         src = Path(work) / "upload"
         _save_upload(file, src)
@@ -670,6 +709,8 @@ async def openai_transcriptions(
             dur = float((probe.stdout or "0").strip() or 0)
         except ValueError:
             dur = 0.0
+        if dur <= 0:
+            raise HTTPException(status_code=400, detail="не удалось определить длительность файла — перекодируйте его")
         if dur > MAX_SYNC_SEC:
             raise HTTPException(
                 status_code=413,
@@ -689,8 +730,26 @@ async def openai_transcriptions(
     return JSONResponse({"text": result["text"]})
 
 
-def _enforce_quota(ctx: dict) -> None:
-    """Суточные лимиты персонального ключа: число задач и часов аудио за 24 ч."""
+_DONE_HOURS_SQL = "coalesce(sum(CASE WHEN status='done' THEN duration END),0)"
+
+
+def _probe_duration(path: Path) -> float:
+    """Длительность файла по ffprobe; 0.0 — если метаданных нет."""
+    try:
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                "-of", "csv=p=0", str(path)],
+                               capture_output=True, text=True, timeout=60)
+        return float((probe.stdout or "0").strip() or 0)
+    except (ValueError, subprocess.SubprocessError, OSError):
+        return 0.0
+
+
+def _enforce_quota(ctx: dict, extra_s: float = 0.0) -> None:
+    """Суточные лимиты персонального ключа: число задач и часы аудио за 24 ч.
+
+    Считаем все задачи за сутки, включая queued/running: иначе лимит обходится
+    параллельными POST, пока предыдущие ещё не посчитаны как done.
+    """
     key_id = ctx.get("key_id")
     limits = ctx.get("limits") or {}
     if not key_id or not limits:
@@ -700,11 +759,11 @@ def _enforce_quota(ctx: dict) -> None:
         jobs_24h = conn.execute("SELECT count(*) FROM jobs WHERE key_id=? AND created>?",
                                 (key_id, since)).fetchone()[0]
         hours_24h = conn.execute(
-            "SELECT coalesce(sum(duration),0) FROM jobs WHERE key_id=? AND created>? AND status='done'",
-            (key_id, since)).fetchone()[0]
+            "SELECT coalesce(sum(CASE WHEN duration IS NULL THEN ? ELSE duration END),0) "
+            "FROM jobs WHERE key_id=? AND created>?", (MAX_HOURS * 3600, key_id, since)).fetchone()[0]
     if limits.get("jobs") is not None and jobs_24h >= int(limits["jobs"]):
         raise HTTPException(status_code=429, detail=f"лимит ключа: {limits['jobs']} задач в сутки")
-    if limits.get("hours") is not None and hours_24h >= float(limits["hours"]):
+    if limits.get("hours") is not None and (hours_24h + extra_s) > float(limits["hours"]) * 3600:
         raise HTTPException(status_code=429, detail=f"лимит ключа: {limits['hours']} часов аудио в сутки")
 
 
@@ -718,66 +777,105 @@ async def create_job(
 ):
     """Асинхронная задача для длинных файлов: вернёт job_id, результат — GET /v1/jobs/{id}."""
     ctx = _auth(x_asr_key, authorization)
-    _enforce_quota(ctx)
     n_spk = _parse_speakers(speakers)
-    thr = float(threshold) if threshold else DEFAULT_THRESHOLD
+    thr = _parse_threshold(threshold)
     job_id = uuid.uuid4().hex[:16]
     job_dir = JOBS_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
     try:
         _save_upload(file, job_dir / "source")
+        dur = _probe_duration(job_dir / "source")
+        if dur > MAX_HOURS * 3600:
+            raise HTTPException(status_code=413, detail=f"файл длиннее {MAX_HOURS:.0f} ч")
+        with _quota_lock:                             # проверка и резерв — атомарно для процесса
+            _enforce_quota(ctx, extra_s=dur or MAX_HOURS * 3600)
+            with _db() as conn:
+                conn.execute("INSERT INTO jobs(id, status, filename, speakers, threshold, created, dir, key_id, duration) "
+                             "VALUES(?,?,?,?,?,?,?,?,?)",
+                             (job_id, "queued", file.filename, n_spk, thr, time.time(), str(job_dir),
+                              ctx["key_id"], dur or None))
     except HTTPException:
         shutil.rmtree(job_dir, ignore_errors=True)
         raise
-    with _db() as conn:
-        conn.execute("INSERT INTO jobs(id, status, filename, speakers, threshold, created, dir, key_id) "
-                     "VALUES(?,?,?,?,?,?,?,?)",
-                     (job_id, "queued", file.filename, n_spk, thr, time.time(), str(job_dir), ctx["key_id"]))
+    except Exception:                                 # обрыв выгрузки: каталог не оставляем
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
     _job_wakeup.set()
     log.info("задача %s: принята (%s, %.1f МБ)", job_id, file.filename, (job_dir / "source").stat().st_size / 1e6)
     return {"job_id": job_id, "status": "queued", "speakers_requested": n_spk, "threshold": thr}
 
 
-def _job(job_id: str) -> sqlite3.Row:
+def _job(job_id: str, ctx: dict | None = None) -> sqlite3.Row:
     with _db() as conn:
         row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-    if row is None:
+    # чужую задачу не подтверждаем существованием: 404, а не 403
+    if row is None or (ctx is not None and ctx.get("ctx") == "key" and row["key_id"] != ctx.get("key_id")):
         raise HTTPException(status_code=404, detail="задача не найдена")
     return row
 
 
-def list_jobs(limit: int = 20) -> list[dict]:
+def _job_scope(ctx: dict) -> tuple[str, tuple]:
+    """Фильтр выборки: персональный ключ видит только свои задачи, админ и legacy — все."""
+    if ctx.get("ctx") == "key":
+        return "WHERE key_id=? ", (ctx["key_id"],)
+    return "", ()
+
+
+def list_jobs(
+    limit: int = 20,
+    x_asr_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+) -> list[dict]:
+    """Последние задачи: свои для ключа приложения, все для админского токена."""
+    ctx = _auth(x_asr_key, authorization)
+    limit = max(1, min(int(limit), 100))
+    where, params = _job_scope(ctx)
     with _db() as conn:
         return [dict(r) for r in conn.execute(
             "SELECT id, status, filename, speakers, duration, speakers_detected, created, finished, error "
-            "FROM jobs ORDER BY created DESC LIMIT ?", (min(limit, 100),))]
+            f"FROM jobs {where}ORDER BY created DESC LIMIT ?", params + (limit,))]
 
 
-def job_status(job_id: str) -> dict:
-    row = dict(_job(job_id))
+def job_status(
+    job_id: str,
+    x_asr_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+) -> dict:
+    ctx = _auth(x_asr_key, authorization)
+    row = dict(_job(job_id, ctx))
     row.pop("dir", None)
     if row["status"] == "running" and row["started"]:
         row["running_s"] = round(time.time() - row["started"], 1)
     return row
 
 
-def job_result(job_id: str) -> JSONResponse:
-    row = _job(job_id)
+def job_result(
+    job_id: str,
+    x_asr_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+) -> JSONResponse:
+    ctx = _auth(x_asr_key, authorization)
+    row = _job(job_id, ctx)
     path = Path(row["dir"]) / "result.json"
     if row["status"] != "done" or not path.exists():
         raise HTTPException(status_code=409, detail=f"результата ещё нет, статус: {row['status']}")
     return JSONResponse(json.loads(path.read_text(encoding="utf-8")))
 
 
-def job_artifact(job_id: str, ext: str) -> PlainTextResponse:
-    row = _job(job_id)
+def job_artifact(
+    job_id: str,
+    ext: str,
+    x_asr_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+) -> PlainTextResponse:
+    ctx = _auth(x_asr_key, authorization)
+    row = _job(job_id, ctx)
     if ext not in {"txt", "srt", "rttm"}:
         raise HTTPException(status_code=400, detail="ext: txt | srt | rttm")
     path = Path(row["dir"]) / f"result.{ext}"
     if row["status"] != "done" or not path.exists():
         raise HTTPException(status_code=409, detail=f"результата ещё нет, статус: {row['status']}")
     return PlainTextResponse(path.read_text(encoding="utf-8"))
-
 
 
 # ---------------------------------------------------------------- реестр API-ключей (только роль api)
@@ -842,13 +940,14 @@ def admin_stats(
 def _key_row(row: sqlite3.Row) -> dict:
     since = time.time() - 86400
     with _db() as conn:
-        jobs_24h, hours_24h = conn.execute(
-            "SELECT count(*), coalesce(sum(duration),0) FROM jobs WHERE key_id=? AND created>?",
-            (row["id"], since)).fetchone()
+        jobs_24h = conn.execute("SELECT count(*) FROM jobs WHERE key_id=? AND created>?",
+                                (row["id"], since)).fetchone()[0]
+        hours_24h = conn.execute(
+            f"SELECT {_DONE_HOURS_SQL} FROM jobs WHERE key_id=? AND created>?", (row["id"], since)).fetchone()[0]
     return {"id": row["id"], "name": row["name"], "owner": row["owner"],
             "created": row["created"], "revoked_at": row["revoked_at"],
             "max_jobs_per_day": row["max_jobs_per_day"], "max_hours_per_day": row["max_hours_per_day"],
-            "note": row["note"], "jobs_24h": jobs_24h, "hours_24h": round(hours_24h, 2),
+            "note": row["note"], "jobs_24h": jobs_24h, "hours_24h": round(hours_24h / 3600, 2),
             "active": row["revoked_at"] is None}
 
 
@@ -899,6 +998,7 @@ def admin_revoke_key(
                            (time.time(), key_id))
     if cur.rowcount == 0:
         raise HTTPException(status_code=404, detail="ключ не найден или уже отозван")
+    _HASH_CACHE.clear()                               # отзыв действует сразу, а не через минуту
     log.info("ключ %s отозван", key_id)
     return {"id": key_id, "status": "revoked"}
 

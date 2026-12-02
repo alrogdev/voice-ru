@@ -7,7 +7,7 @@
 
 | Сервис | Порт | Что делает | Кто ходит |
 |---|---|---|---|
-| `asr/gigaam_server.py` | 8080 → **8445** | OpenAI-совместимая транскрипция: `POST /v1/audio/transcriptions` | только LiteLLM |
+| `asr/gigaam_server.py` (1 воркер) | 8080 → **8445** | OpenAI-совместимая транскрипция: `POST /v1/audio/transcriptions` | только LiteLLM |
 | `diar/gigaam_diar.py`, `DIAR_ROLE=sync` | 8081 → **8444** | то же плюс спикеры, короткие файлы (≤ 20 мин) | только LiteLLM |
 | `diar/gigaam_diar.py`, `DIAR_ROLE=api` | 8082 → **8443** | асинхронные задачи `/v1/jobs` (до 6 ч) | внешние потребители по токену и ACL |
 

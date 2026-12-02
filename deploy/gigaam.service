@@ -13,9 +13,10 @@ Environment=OMP_NUM_THREADS=2
 Environment=GIGAAM_MODEL=gigaam-v3-e2e-ctc
 Environment=GIGAAM_QUANTIZATION=int8
 Environment=GIGAAM_HOST=127.0.0.1
+Environment=GIGAAM_REQUIRE_KEY=1        # пустой ключ = сервис не стартует
 Environment=GIGAAM_PORT=8080
 EnvironmentFile=-/srv/gigaam/.env
-ExecStart=/srv/gigaam/venv/bin/uvicorn gigaam_server:app --host ${GIGAAM_HOST} --port ${GIGAAM_PORT} --workers 2 --no-access-log
+ExecStart=/srv/gigaam/venv/bin/uvicorn gigaam_server:app --host ${GIGAAM_HOST} --port ${GIGAAM_PORT} --workers 1 --no-access-log
 Restart=always
 RestartSec=3
 MemoryMax=3200M
