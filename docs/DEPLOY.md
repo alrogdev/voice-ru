@@ -33,7 +33,7 @@ sudo -u gigaam ./deploy/models/download.sh /srv/gigaam-diar/models
 install -m 644 deploy/gigaam.service deploy/gigaam-diar.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now gigaam gigaam-diar
-systemctl show gigaam-diar -p MemoryMax -p CPUQuota   # 3.5G / 500%
+systemctl show gigaam-diar -p MemoryMax -p CPUQuota   # 3.0G / 500%
 curl -s localhost:8080/health && curl -s localhost:8081/health
 ```
 

@@ -22,7 +22,7 @@ ExecStart=/srv/gigaam-diar/venv/bin/uvicorn gigaam_diar:app --host 0.0.0.0 --por
 Restart=always
 RestartSec=3
 # GigaAM (~1.9 GiB) + диаризация (~0.3 GiB) + буферы декода часовых записей
-MemoryMax=3500M
+MemoryMax=3000M
 CPUQuota=500%
 
 [Install]
