@@ -68,7 +68,22 @@ API_ENABLED = ROLE in {"all", "api"}
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("gigaam-diar")
 
-app = FastAPI(title="GigaAM diarization", version="1.0")
+asr = vad = embedder = None
+
+app = FastAPI(
+    title="GigaAM diarization API",
+    version="1.1",
+    summary="Транскрипция русской речи с разделением спикеров (CPU, ONNX)",
+    description=(
+        "Два маршрута: короткий синхронный (OpenAI-совместимый) и асинхронные задачи "
+        "для длинных записей. Спикеры помечаются `SPEAKER_00…`; число спикеров можно "
+        "передать явно (`speakers`) или оставить на авто-определение по порогу."
+    ),
+    license_info={"name": "MIT", "url": "https://github.com/alrogdev/voice-ru"},
+    docs_url="/docs" if API_ENABLED else None,
+    redoc_url="/redoc" if API_ENABLED else None,
+    openapi_url="/openapi.json" if API_ENABLED else None,
+)
 _lock = threading.Lock()                  # одна модель ASR/диаризации на процесс
 _stats: dict[str, Any] = {"sync": 0, "jobs": 0, "audio_s": 0.0, "elapsed_s": 0.0}
 
@@ -84,8 +99,8 @@ def _load_models() -> None:
     log.info("модели загружены за %.1f с: %s (%s), diar=%s", time.time() - t0, MODEL, QUANT, Path(EMB_MODEL).name)
 
 
-asr = vad = embedder = None
-_load_models()
+if not os.environ.get("DIAR_NO_MODELS"):      # DIAR_NO_MODELS=1 — только схема, без весов
+    _load_models()
 
 
 # ---------------------------------------------------------------- аудио
@@ -634,10 +649,37 @@ def job_artifact(job_id: str, ext: str) -> PlainTextResponse:
 # Экземпляр sync не отдаёт /v1/jobs (404), экземпляр api не отдаёт транскрипцию:
 # границы задаются на уровне процесса, а не одним ufw-правилом на порт.
 if SYNC_ENABLED:
-    app.add_api_route("/v1/audio/transcriptions", openai_transcriptions, methods=["POST"])
+    app.add_api_route(
+        "/v1/audio/transcriptions", openai_transcriptions, methods=["POST"], tags=["transcription"],
+        summary="Транскрипция со спикерами (синхронно)",
+        description=("Короткие записи (до 20 минут). `response_format=json` — текст с префиксами "
+                     "`SPEAKER_00:`; `verbose_json` — сегменты с `speaker`, `start`, `end`, `words`; "
+                     "`text` — плоский текст."),
+    )
 if API_ENABLED:
-    app.add_api_route("/v1/jobs", create_job, methods=["POST"])
-    app.add_api_route("/v1/jobs", list_jobs, methods=["GET"])
-    app.add_api_route("/v1/jobs/{job_id}", job_status, methods=["GET"])
-    app.add_api_route("/v1/jobs/{job_id}/result", job_result, methods=["GET"])
-    app.add_api_route("/v1/jobs/{job_id}/result.{ext}", job_artifact, methods=["GET"])
+    app.add_api_route(
+        "/v1/jobs", create_job, methods=["POST"], tags=["jobs"],
+        summary="Поставить задачу на длинную запись",
+        description=("Файл до 600 МБ и до 6 часов. Возвращает `job_id`; результат забирается "
+                     "маршрутами `/v1/jobs/{job_id}*`. Необязательные поля формы: `speakers` (1..12), "
+                     "`threshold` (0.1..0.95)."),
+        status_code=202,
+    )
+    app.add_api_route(
+        "/v1/jobs", list_jobs, methods=["GET"], tags=["jobs"],
+        summary="Последние задачи", description="До 100 записей, свежие первыми.",
+    )
+    app.add_api_route(
+        "/v1/jobs/{job_id}", job_status, methods=["GET"], tags=["jobs"],
+        summary="Статус задачи",
+        description="`queued` | `running` (есть `running_s`) | `done` | `failed` (есть `error`).",
+    )
+    app.add_api_route(
+        "/v1/jobs/{job_id}/result", job_result, methods=["GET"], tags=["jobs"],
+        summary="Результат задачи целиком",
+        description="Сегменты со спикером и словами, реплики, диагностика диаризации, RTF.",
+    )
+    app.add_api_route(
+        "/v1/jobs/{job_id}/result.{ext}", job_artifact, methods=["GET"], tags=["jobs"],
+        summary="Артефакт результата", description="`ext` = `txt` (текст с префиксами), `srt`, `rttm`.",
+    )
