@@ -55,7 +55,7 @@ curl -s localhost:8081/v1/jobs/$ID/result.srt
 (`max_jobs_per_day`, `max_hours_per_day`), при превышении `429`.
 
 Админка — `admin/`, серверное приложение на платформе Sky:
-`http://voice-ru-admin.apps.app.razgon.ru` (см. `admin/README.md`). Вход по
+`https://voice-ru-admin.apps.app.razgon.ru` (см. `admin/README.md`). Вход по
 логину и паролю; внутри — ключи с суточным расходом, выдача, отзыв и статистика
 по суткам. Админский токен хранится в переменных платформы, в браузер не попадает.
 

@@ -34,7 +34,17 @@ SESSION_SECRET = os.environ.get("SESSION_SECRET") or secrets.token_hex(32)
 TIMEOUT = 30.0
 
 app = FastAPI(title="voice-ru admin", docs_url=None, redoc_url=None)
-app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET, same_site="lax", https_only=False)
+app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET, same_site="lax", https_only=True)
+
+@app.middleware("http")
+async def _force_https(request: Request, call_next):
+    """Публичный вход — https://*.apps.app.razgon.ru. Платформа не редиректит
+    с 80 на 443, поэтому это делаем сами; внутренние проверки без
+    X-Forwarded-Proto не трогаем, /health отдаётся всегда."""
+    if request.headers.get("x-forwarded-proto") == "http" and request.url.path != "/health":
+        url = str(request.url).replace("http://", "https://", 1)
+        return RedirectResponse(url, status_code=308)
+    return await call_next(request)
 
 CSS = """
 :root { --bg:#0f1216; --panel:#161b22; --border:#2a313c; --fg:#e6edf3; --muted:#8b949e;

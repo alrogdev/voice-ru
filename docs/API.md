@@ -146,8 +146,8 @@ max_hours_per_day, note, jobs_24h, hours_24h, active`.
 
 ### Админка с логином и паролем
 `admin/` — отдельное серверное приложение (FastAPI) на платформе Sky:
-`http://voice-ru-admin.apps.app.razgon.ru`. Вход по логину/паролю, сессия —
-подписанная cookie. Токен `GIGAAM_ADMIN_TOKEN` и ключи приложений в браузер не
+`https://voice-ru-admin.apps.app.razgon.ru`. Вход по логину/паролю, сессия —
+подписанная cookie (`Secure`), HTTP перенаправляется на HTTPS кодом `308`. Токен `GIGAAM_ADMIN_TOKEN` и ключи приложений в браузер не
 попадают: страница ходит в сервис сама, с сервера.
 
 Порт процесса — `8888` (требование Sky), переменные `API_BASE`,
