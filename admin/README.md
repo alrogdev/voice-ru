@@ -20,6 +20,28 @@ cookie. Пароль проверяется на сервере (scrypt), в HTM
 и `/redoc` в нём всегда указывают на рабочий сервис. Отдавать его вместе с ключом
 приложения: человеку не нужно объяснять API словами.
 
+## Синхронизация промпта с брифом
+
+Эталон текста — `docs/AGENT-BRIEF.md` в репозитории сервиса. Страница `/prompt`
+держит его копию в `PROMPT_TEMPLATE`, чтобы админка не зависела от соседнего
+каталога при деплое. После правки брифа пересобрать шаблон:
+
+```bash
+python3 - <<'EOF'
+brief = open("docs/AGENT-BRIEF.md").read()
+brief = brief.replace("Та же страница доступна в админке: `/prompt`.\n\n", "")
+brief = brief.replace("https://voice.clawtech.ru:8443", "{base}")
+path = "admin/app.py"
+src = open(path).read()
+start = src.index('PROMPT_TEMPLATE = """')
+end = src.index('"""\n\napp = FastAPI', start)
+open(path, "w").write(src[:start] + 'PROMPT_TEMPLATE = """' + brief.rstrip("\n") + '"""' + src[end + 3:])
+EOF
+```
+
+Тест: отрендерить `/prompt` и сравнить текст с брифом (без строки про админку) —
+должно совпадать символ в символ, кроме подставленного `API_BASE`.
+
 ## Переменные окружения
 
 | Переменная | Что |
