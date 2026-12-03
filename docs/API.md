@@ -62,6 +62,11 @@ multipart: `file`, `response_format`, `speakers` (int, необязательн�
 ### `POST /v1/jobs`
 multipart: `file`, `speakers`, `threshold`.
 
+`speakers` не передан — число определяется автоматически (порог кластеризации 0.65,
+отсев кластеров короче 15 с, слияние близких центроидов). Передан `speakers=N` —
+используется ровно N, авто-эвристики не применяются. Если состав встречи известен,
+передавайте число: точность выше.
+
 ```json
 {"job_id": "4ab5e4f1d6344bf9", "status": "queued", "speakers_requested": 10, "threshold": 0.65}
 ```
