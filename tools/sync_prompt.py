@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import subprocess
 import sys
 from pathlib import Path
 
@@ -55,6 +56,14 @@ def render_file(brief: str) -> str:
     return HEADER + '\nTEMPLATE = """' + template_text(brief) + '\n"""\n'
 
 
+def compile_ok(path: Path) -> tuple[bool, str]:
+    """Проверка синтаксиса записанного модуля: py_compile, без импорта и побочных эффектов."""
+    proc = subprocess.run([sys.executable, "-m", "py_compile", str(path)],
+                          capture_output=True, text=True)
+    detail = (proc.stderr or proc.stdout).strip().splitlines()
+    return proc.returncode == 0, (detail[-1] if detail else "")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="не писать файл, только сравнить")
@@ -72,7 +81,17 @@ def main() -> int:
         print("\n".join(diff))
         print("расхождение: запустите python3 tools/sync_prompt.py", file=sys.stderr)
         return 1
+
     TARGET.write_text(content, encoding="utf-8")
+    ok, error = compile_ok(TARGET)
+    if not ok:
+        # «синхронизировал и сломал импорт» быть не должно: возвращаем как было.
+        if current:
+            TARGET.write_text(current, encoding="utf-8")
+        else:
+            TARGET.unlink(missing_ok=True)
+        print(f"сгенерированный файл не компилируется, откатил: {error}", file=sys.stderr)
+        return 1
     print(f"записано: {TARGET.relative_to(ROOT)} ({len(content)} символов)")
     return 0
 

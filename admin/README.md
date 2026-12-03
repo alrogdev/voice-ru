@@ -29,12 +29,14 @@ cookie. Пароль проверяется на сервере (scrypt), в HTM
 ```bash
 python3 tools/sync_prompt.py           # пересобрать admin/prompt_template.py
 python3 tools/sync_prompt.py --check   # только сравнить, код 1 при расхождении
-python3 tests/check_prompt_sync.py     # приёмка: страница = бриф, символ в символ
+bash tests/run_all.sh                  # обе проверки перед деплоем
 ```
 
 `tests/check_prompt_sync.py` подставляет боевой адрес и сравнивает шаблон с брифом
 (строка-ссылка на `/prompt` в бриф не попадает). При расхождении печатает diff и
-выходит с кодом 1 — этого достаточно для CI.
+выходит с кодом 1; `tests/run_all.sh` гоняет его вместе с `check_public_safety.py`.
+`sync_prompt.py` после записи компилирует результат (`py_compile`) и откатывает
+файл, если шаблон не собирается.
 
 ## Переменные окружения
 
@@ -48,6 +50,10 @@ python3 tests/check_prompt_sync.py     # приёмка: страница = бр
 | `SESSION_SECRET` | секрет подписи cookie |
 
 ## Развёртывание
+
+Перед выкладкой из корня репозитория — `bash tests/run_all.sh`: проверяет, что
+`/prompt` не разъехался с брифом, и что в публичном дереве нет адресов и секретов.
+Падает на первой красной, поэтому забыть проверку не получится.
 
 ```bash
 sky app create voice-ru-admin python
