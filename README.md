@@ -70,6 +70,8 @@ curl -s localhost:8081/v1/jobs/$ID/result.srt
 * [`docs/LITELLM.md`](docs/LITELLM.md) — подключение к LiteLLM и почему через прокси
   проходит только текст.
 * [`docs/DEPLOY.md`](docs/DEPLOY.md) — systemd и Docker, ufw, диагностика.
+* [`docs/TLS.md`](docs/TLS.md) — Caddy, сертификат Let's Encrypt, почему не DNS-01.
+* [`docs/AGENT-BRIEF.md`](docs/AGENT-BRIEF.md) — готовый текст для разработчика приложения-потребителя.
 
 ## Ограничения
 
