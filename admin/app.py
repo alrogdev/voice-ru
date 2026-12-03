@@ -4,7 +4,7 @@
 не попадают в браузер. Сессия — подписанная cookie, пароль проверяется на сервере.
 
 Переменные окружения:
-  API_BASE              адрес сервиса, например http://voice.clawtech.ru:8082
+  API_BASE              адрес сервиса, например https://voice.clawtech.ru:8443
   API_ADMIN_TOKEN       GIGAAM_ADMIN_TOKEN сервиса (не отдаётся клиенту)
   ADMIN_USER            логин администратора (по умолчанию admin)
   ADMIN_PASSWORD        пароль (простой вариант)
@@ -20,6 +20,7 @@ import math
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 from urllib.parse import quote
@@ -37,143 +38,14 @@ ADMIN_PASSWORD_HASH = os.environ.get("ADMIN_PASSWORD_HASH", "")
 SESSION_SECRET = os.environ.get("SESSION_SECRET") or secrets.token_hex(32)
 TIMEOUT = 30.0
 
-# Готовый промпт для разработчика/ассистента: подставляется фактический API_BASE.
-PROMPT_TEMPLATE = """# Бриф для разработки: API распознавания и диаризации
+# Текст страницы /prompt — отдельный модуль: его генерирует tools/sync_prompt.py
+# из docs/AGENT-BRIEF.md. Путь добавляем сами, потому что app.py могут
+# импортировать по абсолютному пути, а не из каталога admin.
+_ADMIN_DIR = os.path.dirname(os.path.abspath(__file__))
+if _ADMIN_DIR not in sys.path:
+    sys.path.insert(0, _ADMIN_DIR)
+from prompt_template import TEMPLATE as PROMPT_TEMPLATE  # noqa: E402
 
-Готовый текст для разработчика или агента, который пишет приложение-потребитель.
-Отдавать вместе с ключом приложения; внутренних деталей (хосты, ACL, админский
-токен) здесь нет намеренно.
-
-## Что это
-
-Сервис на своём железе: транскрипция русской речи + диаризация (кто говорил).
-Модель GigaAM v3, диаризация sherpa-onnx. Асинхронный API для длинных записей:
-встречи, звонки, до 6 часов на файл.
-
-## Адрес и документация
-
-- Базовый адрес: {base} — только HTTPS
-- OpenAPI 3.1: {base}/openapi.json
-- Swagger UI: {base}/docs
-- ReDoc: {base}/redoc
-
-## Авторизация
-
-`Authorization: Bearer <ключ>` — ключ выдаёт администратор сервиса, вид `vr-…`.
-Один ключ на приложение. Ключ нельзя зашивать в браузерный или мобильный клиент:
-запросы идут с вашего сервера.
-
-## Как устроен вызов
-
-1. `POST /v1/jobs` — multipart:
-   - `file` — аудио (wav/mp3/m4a/flac/ogg), до 600 МБ, до 6 часов;
-   - `speakers` — необязательно, 1..12;
-   - `threshold` — необязательно, 0.10..0.95 (порог кластеризации).
-
-   Ответ `202`: `{"job_id": "...", "status": "queued", "speakers_requested": 4, "threshold": 0.65}`
-
-   Длительность проверяется при приёме (`ffprobe`), поэтому файл длиннее 6 часов
-   отбивается сразу с `413`.
-
-2. `GET /v1/jobs/{job_id}` — статус: `queued`, `running` (есть `running_s`),
-   `done` (есть `speakers_detected`, `duration`), `failed` (есть `error`).
-
-3. `GET /v1/jobs/{job_id}/result` — результат целиком в JSON:
-
-   ```json
-   {"task": "transcribe", "duration": 1451.7, "speakers_detected": 4,
-    "text": "…", "segments": [{"start": 2.88, "end": 5.5, "speaker": "SPEAKER_00",
-    "text": "…", "words": [{"start": 2.88, "end": 3.08, "text": "…"}]}],
-    "turns": [{"start": 2.9, "end": 5.4, "speaker": "SPEAKER_00"}],
-    "diarization": {"clusters_found": 26, "threshold": 0.65, "clusters": […]},
-    "rtf": 0.2}
-   ```
-
-   Пока задача не `done` — `409`.
-
-4. Готовые файлы: `GET /v1/jobs/{job_id}/result.txt`, `.srt`, `.rttm`.
-
-   Важно про `result.json`: маршрута нет, но это **не** `404`. Запрос
-   `GET /v1/jobs/{job_id}/result.json` отвечает `400` с телом
-   `{"detail": "ext: txt | srt | rttm"}` — JSON целиком отдаёт `/result`
-   (без расширения). Если увидели такой `400`, дело не в задаче и не в ключе.
-
-5. `GET /v1/jobs?limit=20` — свои задачи (1..100, отрицательное приводится к 1).
-   Возвращаются только задачи этого ключа: на чужую `job_id` придёт `404`.
-
-## Число спикеров
-
-- `speakers` не передан — сервис определяет сам (порог 0.65, отсев кластеров
-  короче 15 с, слияние близких центроидов). На реальной встрече из 3 человек
-  авто-режим даёт 4 кластера.
-- `speakers=N` передан — используется ровно N, авто-эвристики не применяются.
-  Если состав встречи известен, передавайте число: точность выше.
-
-Кластеризация живёт внутри одной задачи: голоса не сохраняются, между прогонами
-сервис никого не узнаёт. «Спикер 1/2/3» стабильны только внутри одной записи.
-
-## Ограничения
-
-| Что | Значение |
-|---|---|
-| Размер файла | до 600 МБ |
-| Длительность | до 6 часов |
-| Хранение результата | 48 часов, потом удаляется вместе с задачей |
-| Очередь | одна: несколько длинных записей ждут друг друга |
-| Файл без метаданных длительности | принимается: `ffprobe` вернёт 0, длительность определится при декодировании (частая история у webm/ogg). В суточный лимит такая задача до завершения считается как 6 часов (резерв), после — по фактической длительности |
-| Синхронный маршрут | приложениям не доступен, только шлюзу LLM |
-
-## Коды ошибок
-
-| Код | Когда |
-|---|---|
-| `400` | `speakers` не число или вне 1..12 (`speakers вне диапазона 1..12`), `threshold` не число или вне 0.10..0.95, неизвестное расширение артефакта (`ext: txt | srt | rttm`) |
-| `401` | нет ключа или ключ неверный/отозван |
-| `404` | задачи нет или она принадлежит другому ключу |
-| `409` | результат запрошен до завершения задачи |
-| `413` | файл больше 600 МБ или длиннее 6 часов |
-| `429` | исчерпан суточный лимит ключа (тело содержит текст лимита) |
-| `500` | ошибка обработки, подробности в `detail` |
-
-## Пример на Python
-
-```python
-import time
-import requests
-
-BASE = "{base}"
-KEY = "vr-..."
-H = {"Authorization": f"Bearer {KEY}"}
-
-with open("meeting.m4a", "rb") as f:
-    r = requests.post(f"{BASE}/v1/jobs", headers=H,
-                      files={"file": f}, data={"speakers": 3}, timeout=600)
-r.raise_for_status()          # 202
-job = r.json()["job_id"]
-
-while True:
-    s = requests.get(f"{BASE}/v1/jobs/{job}", headers=H, timeout=60).json()
-    if s["status"] in ("done", "failed"):
-        break
-    time.sleep(30)
-
-if s["status"] == "failed":
-    raise RuntimeError(s["error"])
-
-result = requests.get(f"{BASE}/v1/jobs/{job}/result", headers=H, timeout=120).json()
-print(result["speakers_detected"], result["text"][:200])
-srt = requests.get(f"{BASE}/v1/jobs/{job}/result.srt", headers=H, timeout=120).text
-```
-
-Опрос статуса раз в 30 секунд достаточен: RTF около 0.2, то есть часовая запись
-обрабатывается примерно за 12–15 минут.
-
-## Чего не делать
-
-- Не ходить на `/admin/*` — это админские маршруты, ключ приложения там не работает.
-- Не ждать синхронного ответа на длинный файл.
-- Не зашивать ключ в клиентское приложение.
-- Не рассчитывать на узнавание людей между записями — сервис этого не делает."""
 
 app = FastAPI(title="voice-ru admin", docs_url=None, redoc_url=None)
 app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET, same_site="lax", https_only=True)

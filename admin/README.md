@@ -23,30 +23,24 @@ cookie. Пароль проверяется на сервере (scrypt), в HTM
 ## Синхронизация промпта с брифом
 
 Эталон текста — `docs/AGENT-BRIEF.md` в репозитории сервиса. Страница `/prompt`
-держит его копию в `PROMPT_TEMPLATE`, чтобы админка не зависела от соседнего
-каталога при деплое. После правки брифа пересобрать шаблон:
+рендерит `admin/prompt_template.py`, который генерируется из брифа: админка не
+зависит от соседнего каталога при деплое, а текст не правят руками.
 
 ```bash
-python3 - <<'EOF'
-brief = open("docs/AGENT-BRIEF.md").read()
-brief = brief.replace("Та же страница доступна в админке: `/prompt`.\n\n", "")
-brief = brief.replace("https://voice.clawtech.ru:8443", "{base}")
-path = "admin/app.py"
-src = open(path).read()
-start = src.index('PROMPT_TEMPLATE = """')
-end = src.index('"""\n\napp = FastAPI', start)
-open(path, "w").write(src[:start] + 'PROMPT_TEMPLATE = """' + brief.rstrip("\n") + '"""' + src[end + 3:])
-EOF
+python3 tools/sync_prompt.py           # пересобрать admin/prompt_template.py
+python3 tools/sync_prompt.py --check   # только сравнить, код 1 при расхождении
+python3 tests/check_prompt_sync.py     # приёмка: страница = бриф, символ в символ
 ```
 
-Тест: отрендерить `/prompt` и сравнить текст с брифом (без строки про админку) —
-должно совпадать символ в символ, кроме подставленного `API_BASE`.
+`tests/check_prompt_sync.py` подставляет боевой адрес и сравнивает шаблон с брифом
+(строка-ссылка на `/prompt` в бриф не попадает). При расхождении печатает diff и
+выходит с кодом 1 — этого достаточно для CI.
 
 ## Переменные окружения
 
 | Переменная | Что |
 |---|---|
-| `API_BASE` | `http://voice.clawtech.ru:8082` |
+| `API_BASE` | `https://voice.clawtech.ru:8443` |
 | `API_ADMIN_TOKEN` | `GIGAAM_ADMIN_TOKEN` сервиса (приватная переменная платформы) |
 | `ADMIN_USER` | логин администратора, по умолчанию `admin` |
 | `ADMIN_PASSWORD_HASH` | `scrypt$salt$hash` из `hash_password.py` (предпочтительно) |
@@ -58,7 +52,7 @@ EOF
 ```bash
 sky app create voice-ru-admin python
 sky env set voice-ru-admin \
-  API_BASE=http://voice.clawtech.ru:8082 \
+  API_BASE=https://voice.clawtech.ru:8443 \
   API_ADMIN_TOKEN=<GIGAAM_ADMIN_TOKEN> -p \
   ADMIN_USER=admin \
   SESSION_SECRET=<случайная строка> -p
@@ -79,6 +73,7 @@ sky app bind voice-ru-admin
 * Публичный вход — TLS есть у платформы (`*.apps.app.razgon.ru`), но с 80 на 443
   она не редиректит: это делает само приложение. HTTP-порт остаётся открытым,
   поэтому `https_only` у cookie обязателен.
-* Участок **админка → сервис** идёт на `http://voice.clawtech.ru:8082`: TLS там
-  нет. Токен не покидает сервер, но трафик между хостами не шифрован.
+* Участок **админка → сервис** идёт на `https://voice.clawtech.ru:8443` (Caddy,
+  сертификат Let's Encrypt): нешифрованных участков между админкой и сервисом нет.
+  Порт `8082` слушает только loopback хоста сервиса и снаружи закрыт.
 * Ключи приложений показываются один раз (в сервисе хранится sha256).
