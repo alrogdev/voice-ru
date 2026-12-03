@@ -38,104 +38,117 @@ SESSION_SECRET = os.environ.get("SESSION_SECRET") or secrets.token_hex(32)
 TIMEOUT = 30.0
 
 # Готовый промпт для разработчика/ассистента: подставляется фактический API_BASE.
-PROMPT_TEMPLATE = """# Сервис распознавания речи voice-ru — краткое руководство
+PROMPT_TEMPLATE = """# Сервис распознавания речи voice-ru: как встроить
 
 ## Что это
-Сервис на своём железе: транскрипция русской речи + диаризация (кто говорил),
-GigaAM v3 + sherpa-onnx. Асинхронный API для длинных записей: встречи, звонки,
-до 6 часов на файл.
+Транскрипция русской речи + диаризация (кто говорил): GigaAM v3 и sherpa-onnx.
+Асинхронный API для длинных записей — встречи, звонки, до 6 часов на файл.
 
-## Где взять описание API
-- Машиночитаемая спецификация (OpenAPI 3.1): {base}/openapi.json
+## Адрес и документация
+- Базовый адрес: {base} — только HTTPS, HTTP не работает.
+- OpenAPI 3.1: {base}/openapi.json
 - Swagger UI: {base}/docs
 - ReDoc: {base}/redoc
-- Текстовая документация и примеры: github.com/alrogdev/voice-ru, файлы
-  `docs/API.md` и `docs/TLS.md`
 
-## Доступ
-- Базовый адрес: {base}
-- Аутентификация: `Authorization: Bearer <ключ>`; ключ выдаёт администратор
-  сервиса, выглядит как `vr-...`. Legacy-токен `GIGAAM_API_KEY` — только для шлюза,
-  приложениям его не дают.
-- Ключ привязан к приложению: у него есть суточные лимиты (задач и часов аудио).
-  Превышение → `429` с текстом лимита.
+## Авторизация
+`Authorization: Bearer <ключ>` — ключ вида `vr-…` выдаёт администратор сервиса.
+Один ключ на приложение, живёт в переменных окружения вашего сервера: в браузер
+и в мобильный клиент его зашивать нельзя. У ключа суточные лимиты (задачи и часы
+аудио) — при превышении `429` с текстом лимита.
 
-## Как устроен вызов (асинхронно)
-1. `POST {base}/v1/jobs` multipart: `file` (до 600 МБ), необязательные
-   `speakers` (число спикеров) и `threshold` (порог кластеризации).
-   Ответ `202`: `{{"job_id": "...", "status": "queued"}}`.
-2. `GET {base}/v1/jobs/{{job_id}}` — статус: `queued`, `running`, `done`, `failed`;
-   в `done` есть число найденных спикеров и длительность.
-3. `GET {base}/v1/jobs/{{job_id}}/result.json` (или `.txt`, `.srt`, `.rttm`) —
-   готовый результат. Пока задача не `done` — `409`.
-4. `GET {base}/v1/jobs` — список своих задач (по ключу), с ограничением.
+## Как устроен вызов
+1. `POST {base}/v1/jobs` — multipart:
+   - `file` — аудио (wav/mp3/m4a/flac/ogg), до 600 МБ и до 6 часов;
+   - `speakers` — необязательно, 1..12;
+   - `threshold` — необязательно, 0.10..0.95 (по умолчанию 0.65).
 
-Число спикеров: не передали `speakers` — сервис определит сам (порог 0.65, отсев
-кластеров короче 15 с, слияние близких центроидов). Передали `speakers=N` — используется
-ровно N, авто-эвристики не применяются. Если состав встречи известен, передавайте число:
-точность выше.
+   Ответ `202`: `{"job_id": "…", "status": "queued", "speakers_requested": 4, "threshold": 0.65}`
+
+   Длительность проверяется на приёме (`ffprobe`), поэтому файл длиннее 6 часов
+   отбивается сразу с `413`.
+
+2. `GET {base}/v1/jobs/{job_id}` — статус: `queued`, `running` (есть `running_s`),
+   `done` (есть `speakers_detected` и `duration`), `failed` (есть `error`).
+
+3. `GET {base}/v1/jobs/{job_id}/result` — результат целиком в JSON:
+   ```json
+   {"task": "transcribe", "duration": 1451.7, "speakers_detected": 4,
+    "text": "…", "segments": [{"start": 2.88, "end": 5.5, "speaker": "SPEAKER_00",
+    "text": "…", "words": [{"start": 2.88, "end": 3.08, "text": "…"}]}],
+    "turns": [{"start": 2.9, "end": 5.4, "speaker": "SPEAKER_00"}],
+    "diarization": {"clusters_found": 26, "threshold": 0.65, "clusters": […]},
+    "rtf": 0.2}
+   ```
+   Пока задача не `done` — `409`. Отдельного `result.json` нет: JSON отдаёт `/result`.
+
+4. Готовые файлы: `GET {base}/v1/jobs/{job_id}/result.txt`, `.srt`, `.rttm`.
+
+5. `GET {base}/v1/jobs?limit=20` — последние задачи (1..100; больше 100 → 100,
+   меньше 1 → 1). Возвращаются только задачи этого ключа: на чужой `job_id` — `404`.
+
+## Число спикеров
+- `speakers` не передан — сервис определяет сам: порог 0.65, кластеры короче 15 с
+  отсеиваются, близкие центроиды сливаются. На встрече из 3 человек авто-режим
+  обычно даёт 4 кластера.
+- `speakers=N` — используется ровно N, авто-эвристики не применяются. Если состав
+  известен, передавайте число: точность выше.
+
+Кластеризация живёт внутри одной задачи: голоса не сохраняются, между прогонами
+сервис никого не узнаёт, `SPEAKER_00` стабилен только внутри одной записи.
 
 ## Ограничения
-- Форматы аудио: wav/mp3/m4a/flac/ogg (что понимает libsndfile/ffmpeg хоста).
-- Размер файла: до 600 МБ. Длительность задачи: до 6 часов.
-- Готовые файлы и результаты хранятся 48 часов, потом удаляются вместе с задачей.
-- Очередь одна: несколько длинных записей подряд ждут друг друга.
-- Синхронного маршрута для внешних приложений нет (`sync` открыт только шлюзу).
+- Формат: wav/mp3/m4a/flac/ogg; размер файла — до 600 МБ; длительность — до 6 часов.
+- Результат и готовые файлы хранятся 48 часов, потом удаляются вместе с задачей.
+- Очередь одна: несколько длинных записей ждут друг друга.
+- Синхронного маршрута для приложений нет — он открыт только шлюзу LLM.
 
-## Примеры
+## Коды ошибок
+- `400` — `speakers`/`threshold` вне диапазона или не число; не удалось определить длительность.
+- `401` — нет ключа, ключ неверный или отозван.
+- `403` — админский маршрут без админского токена.
+- `404` — задачи нет или она принадлежит другому ключу.
+- `409` — результат запрошен до завершения задачи.
+- `413` — файл больше 600 МБ или длиннее 6 часов.
+- `429` — исчерпан суточный лимит ключа (в теле текст лимита).
+- `500` — ошибка обработки, подробности в `detail`.
 
-curl:
-```bash
-KEY='vr-...'
-ID=$(curl -s -X POST {base}/v1/jobs \\
-        -H "Authorization: Bearer $KEY" -F file=@meeting.m4a \\
-      | jq -r .job_id)
-while :; do
-  S=$(curl -s {base}/v1/jobs/$ID -H "Authorization: Bearer $KEY" | jq -r .status)
-  [ "$S" = done ] && break
-  [ "$S" = failed ] && break
-  sleep 30
-done
-curl -s {base}/v1/jobs/$ID/result.srt -H "Authorization: Bearer $KEY" > meeting.srt
-```
-
-Python (requests):
+## Пример на Python
 ```python
-import requests, time
+import time
+import requests
 
 BASE = "{base}"
 KEY = "vr-..."
-H = {{"Authorization": f"Bearer {{KEY}}"}}
+H = {"Authorization": f"Bearer {KEY}"}
 
 with open("meeting.m4a", "rb") as f:
-    r = requests.post(f"{{BASE}}/v1/jobs", headers=H,
-                      files={{"file": f}}, data={{"speakers": 4}}, timeout=300)
-r.raise_for_status()
+    r = requests.post(f"{BASE}/v1/jobs", headers=H,
+                      files={"file": f}, data={"speakers": 3}, timeout=600)
+r.raise_for_status()          # 202
 job = r.json()["job_id"]
 
 while True:
-    s = requests.get(f"{{BASE}}/v1/jobs/{{job}}", headers=H).json()
+    s = requests.get(f"{BASE}/v1/jobs/{job}", headers=H, timeout=60).json()
     if s["status"] in ("done", "failed"):
         break
     time.sleep(30)
 
-print(requests.get(f"{{BASE}}/v1/jobs/{{job}}/result.json", headers=H).json())
+if s["status"] == "failed":
+    raise RuntimeError(s["error"])
+
+result = requests.get(f"{BASE}/v1/jobs/{job}/result", headers=H, timeout=120).json()
+print(result["speakers_detected"], result["text"][:200])
+srt = requests.get(f"{BASE}/v1/jobs/{job}/result.srt", headers=H, timeout=120).text
 ```
 
-## Коды ошибок
-- `401` — нет или неверный ключ; `403` — админский маршрут без админского токена.
-- `404` — задача не найдена или принадлежит другому ключу.
-- `409` — результат запрошен до завершения задачи.
-- `413` — файл больше лимита.
-- `429` — исчерпан суточный лимит ключа.
-- `500` — ошибка обработки, в теле `detail`.
+Опрос статуса раз в 30 секунд достаточен: RTF около 0.2, то есть часовая запись
+обрабатывается примерно за 12–15 минут.
 
 ## Чего не делать
-- Не ходить на `/admin/*`: это админские маршруты, ключ приложения там не работает.
-- Не рассчитывать на синхронный ответ: длинная запись обрабатывается минутами,
-  считайте время по статусу задачи, а не по таймауту запроса.
-- Не зашивать ключ в клиентское приложение (браузер/мобильный APK) — только сервер.
-"""
+- Не ходить на `/admin/*` — это админские маршруты, ключ приложения там не работает.
+- Не ждать синхронного ответа на длинный файл: считайте время по статусу задачи.
+- Не зашивать ключ в клиентское приложение (браузер, мобильный APK) — только сервер.
+- Не рассчитывать на узнавание людей между записями — сервис этого не делает."""
 
 app = FastAPI(title="voice-ru admin", docs_url=None, redoc_url=None)
 app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET, same_site="lax", https_only=True)
@@ -609,7 +622,7 @@ def prompt_page(request: Request):
     if redir := _need_auth(request):
         return redir
     base = API_BASE or "https://voice.clawtech.ru:8443"
-    text = PROMPT_TEMPLATE.format(base=base)
+    text = PROMPT_TEMPLATE.replace("{base}", base)
     body = f"""
       <div class=topbar><h1>Промпт для разработчика</h1>
         <nav><a href='/'>← к ключам</a>
