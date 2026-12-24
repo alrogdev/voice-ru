@@ -1,6 +1,6 @@
 # voice-ru
 
-Распознавание русской речи и диаризация спикеров на своём железе: GigaAM v3 (ONNX, int8)
+Распознавание русской речи и диаризация спикеров на своём железе: GigaAM v4 (ONNX, int8, ru+en)
 плюс pyannote-сегментация и 3D-Speaker эмбеддинги в sherpa-onnx. CPU-only, без GPU и без torch.
 
 Два сервиса, один хост:
@@ -107,7 +107,7 @@ curl -s localhost:8081/v1/jobs/$ID/result.srt
 
 ## Лицензии
 
-Код этого репозитория — MIT (см. `LICENSE`). Модели: GigaAM v3 — MIT (Sber),
+Код этого репозитория — MIT (см. `LICENSE`). Модели: GigaAM v4 — MIT (Sber),
 pyannote segmentation-3.0 — MIT (CNRS), 3D-Speaker CAM++ — Apache-2.0 (по
 документации проекта 3D-Speaker). Перед коммерческим использованием сверьте
 лицензии моделей на их страницах.

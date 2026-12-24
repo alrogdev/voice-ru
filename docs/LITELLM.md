@@ -32,7 +32,7 @@ if any(key in raw_response_json for key in TranscriptionResponse.model_fields):
 model_list:
   - model_name: voice-ru
     litellm_params:
-      model: openai/gigaam-v3-e2e-ctc
+      model: openai/gigaam-v4-e2e-ctc
       api_base: https://voice.clawtech.ru:8445/v1
       api_key: os.environ/VOICE_ASR_KEY
     model_info:
@@ -42,7 +42,7 @@ model_list:
 
   - model_name: voice-ru-diarize
     litellm_params:
-      model: openai/gigaam-v3-e2e-ctc
+      model: openai/gigaam-v4-e2e-ctc
       api_base: https://voice.clawtech.ru:8444/v1
       api_key: os.environ/VOICE_ASR_KEY
     model_info:

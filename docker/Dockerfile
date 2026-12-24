@@ -16,7 +16,7 @@ COPY diar/ /app/diar/
 
 ENV PYTHONUNBUFFERED=1 \
     OMP_NUM_THREADS=2 \
-    GIGAAM_MODEL=gigaam-v3-e2e-ctc \
+    GIGAAM_MODEL=gigaam-v4-e2e-ctc \
     GIGAAM_QUANTIZATION=int8 \
     DIAR_MODELS_DIR=/models \
     DIAR_JOBS_DIR=/var/lib/gigaam-diar/jobs

@@ -24,6 +24,9 @@ multipart: `file`, `model` (игнорируется), `language` (эхо в о�
 * `text` → plain text
 * `verbose_json` → `{task, language, duration, text, segments[], words[]}`
 
+У v4 e2e-головы в `words[].text` может попадать пунктуация («Коллеги.»), числа
+нормализуются цифрами («3 задачи», «1 по документации»).
+
 Порог VAD `GIGAAM_VAD_OVER_S` (25 с): длиннее — автоматически режется silero VAD.
 Лимит файла 200 МБ, больше — `413`.
 

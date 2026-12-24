@@ -11,7 +11,7 @@ WorkingDirectory=/srv/gigaam-diar
 Environment=PYTHONUNBUFFERED=1
 Environment=OMP_NUM_THREADS=2
 Environment=DIAR_ROLE=sync
-Environment=GIGAAM_MODEL=gigaam-v3-e2e-ctc
+Environment=GIGAAM_MODEL=gigaam-v4-e2e-ctc
 Environment=GIGAAM_QUANTIZATION=int8
 Environment=DIAR_MODELS_DIR=/srv/gigaam-diar/models
 Environment=DIAR_JOBS_DIR=/var/lib/gigaam-diar/jobs

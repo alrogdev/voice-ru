@@ -1,5 +1,5 @@
-# ASR: GigaAM v3 через onnx-asr. Пины сняты с рабочего стенда.
-onnx-asr==0.12.0
+# ASR: GigaAM v4 (ru+en) через onnx-asr. Пины сняты с рабочего стенда.
+onnx-asr==0.13.0
 onnxruntime==1.30.0
 numpy==2.5.3
 fastapi==0.142.2

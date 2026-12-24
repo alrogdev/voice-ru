@@ -1,5 +1,5 @@
 [Unit]
-Description=GigaAM v3 INT8 ASR service (OpenAI-compatible /v1/audio/transcriptions)
+Description=GigaAM v4 INT8 ASR service (OpenAI-compatible /v1/audio/transcriptions)
 After=network-online.target
 Wants=network-online.target
 
@@ -10,7 +10,7 @@ Group=gigaam
 WorkingDirectory=/srv/gigaam
 Environment=PYTHONUNBUFFERED=1
 Environment=OMP_NUM_THREADS=2
-Environment=GIGAAM_MODEL=gigaam-v3-e2e-ctc
+Environment=GIGAAM_MODEL=gigaam-v4-e2e-ctc
 Environment=GIGAAM_QUANTIZATION=int8
 Environment=GIGAAM_HOST=127.0.0.1
 Environment=GIGAAM_REQUIRE_KEY=1        # пустой ключ = сервис не стартует
@@ -21,7 +21,7 @@ Restart=always
 RestartSec=3
 MemoryMax=3200M
 # модель прогревается на старте: первый запрос не платит за инициализацию
-ExecStartPre=/srv/gigaam/venv/bin/python -c "import onnx_asr,os; onnx_asr.load_model(os.environ.get('GIGAAM_MODEL','gigaam-v3-e2e-ctc'), quantization=os.environ.get('GIGAAM_QUANTIZATION','int8')); print('модель прогрета')"
+ExecStartPre=/srv/gigaam/venv/bin/python -c "import onnx_asr,os; onnx_asr.load_model(os.environ.get('GIGAAM_MODEL','gigaam-v4-e2e-ctc'), quantization=os.environ.get('GIGAAM_QUANTIZATION','int8')); print('модель прогрета')"
 
 [Install]
 WantedBy=multi-user.target

@@ -5,7 +5,7 @@
   2. Асинхронные задачи — для файлов до нескольких часов: POST /v1/jobs -> GET /v1/jobs/{id}.
 
 Движки:
-  * ASR — GigaAM v3 e2e CTC (int8, onnx-asr) + silero VAD;
+  * ASR — GigaAM v4 e2e CTC (int8, onnx-asr) + silero VAD;
   * диаризация — sherpa-onnx: pyannote segmentation-3.0 + 3dspeaker campplus + AHC.
 
 Число спикеров: если задано (form-поле speakers), кластеризация идёт по нему;
@@ -38,7 +38,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- настройки
-MODEL = os.environ.get("GIGAAM_MODEL", "gigaam-v3-e2e-ctc")
+MODEL = os.environ.get("GIGAAM_MODEL", "gigaam-v4-e2e-ctc")
 QUANT = os.environ.get("GIGAAM_QUANTIZATION", "int8")
 TARGET_SR = 16000
 API_KEY = os.environ.get("GIGAAM_API_KEY", "")          # legacy-токен: шлюз и эксплуатация

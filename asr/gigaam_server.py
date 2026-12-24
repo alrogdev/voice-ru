@@ -1,4 +1,4 @@
-"""HTTP-служба распознавания речи GigaAM v3 (INT8 ONNX).
+"""HTTP-служба распознавания речи GigaAM v4 (INT8 ONNX, ru+en).
 
 Запуск: uvicorn gigaam_server:app --host <адрес> --port 8080
 Проверка: curl -s localhost:8080/health
@@ -33,7 +33,7 @@ import soundfile as sf
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 
-MODEL = os.environ.get("GIGAAM_MODEL", "gigaam-v3-e2e-ctc")
+MODEL = os.environ.get("GIGAAM_MODEL", "gigaam-v4-e2e-ctc")
 QUANT = os.environ.get("GIGAAM_QUANTIZATION", "int8")
 API_KEY = os.environ.get("GIGAAM_API_KEY", "")          # пусто = без проверки (только для локалхоста)
 MAX_BYTES = int(os.environ.get("GIGAAM_MAX_BYTES", str(200 * 1024 * 1024)))
@@ -51,7 +51,7 @@ log = logging.getLogger("gigaam")
 if not API_KEY:
     log.warning("GIGAAM_API_KEY пуст: проверка ключа выключена, эндпоинт открыт")
 
-app = FastAPI(title="GigaAM v3 ASR", version="1.1")
+app = FastAPI(title="GigaAM v4 ASR", version="1.2")
 _lock = threading.Lock()                                # модель одна: считаем по одному запросу
 _stats: dict[str, object] = {"requests": 0, "audio_s": 0.0, "elapsed_s": 0.0, "rtfx": None}
 
@@ -113,8 +113,9 @@ def _decode(raw: bytes) -> tuple[np.ndarray, float]:
 def _words(tokens: list[str] | None, times: list[float] | None, offset: float = 0.0) -> list[dict]:
     """Токены CTC-BPE -> слова с временами.
 
-    В GigaAM v3 пробел — отдельный токен, а не префикс следующего, поэтому границу слова
-    задаёт именно он (и токены, начинающиеся с пробела, тоже считаем границей).
+    В GigaAM (v3 и v4 CTC) пробел — отдельный токен `▁`, а не префикс следующего,
+    поэтому границу слова задаёт именно он (и токены, начинающиеся с пробела, тоже
+    считаем границей).
 
     offset нужен для сегментов VAD: там времена токенов отсчитываются от начала
     сегмента, а наружу мы отдаём абсолютное время записи.
